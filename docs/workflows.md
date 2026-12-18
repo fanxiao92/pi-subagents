@@ -513,6 +513,14 @@ Configure the worktree provider, native path layout, base directory, and setup h
 
 Setup waits remain nonblocking and cancellable. Normal cleanup, including detached foreground finalization, waits for the same in-process setup turn rather than retaining worktrees merely because another setup is active. This is not a cross-process lock. Hooks must follow the [finite setup contract](configuration.md#worktreesetuphook).
 
+### Explicit task checkout before launch (internal)
+
+`acquireTaskWorktree` in `src/runs/shared/worktree.ts` is for a parent that needs a verified `cwd` **before** choosing placement. It is not a new tool option. Supply an absolute source `cwd`, `parentSessionId`, `runId`, stable `spec` and `task` (or role) keys, and the expected full `baseCommit`. `baseRef` is still a named ref or `HEAD`; its resolved commit must match. Keys use 1–64 ASCII letters, digits, `_` or `-`, start with a letter or digit and exclude Windows device names.
+
+The native allocator uses `<dedicatedRoot>/<repo>/<spec>/<task>` outside checkouts, honoring `baseDir` and `branchPrefix`. It does not link the parent's dependencies or run a setup hook. The result identifies `repoRoot`, `baseCommit`, `branch`, `worktreePath`, the owner and `handoffPath`. Pass **only the returned `cwd`** (including any source subdirectory) as the executor directory. Do not request another managed worktree, combine `machine` with `worktree: true`, or fall back to the parent on failure.
+
+The repository lock protects admission; the existing handoff under the Git common directory holds the exclusive writer grant across processes. Call the returned `endWrite()` only after proving the writer has stopped or never started. Unknown launch or exit means keep the grant. Only the same parent and run may reacquire a clean, unchanged checkout at the pinned base. Process exit, a matching path or a clean status alone is not ownership proof. Returning a grant never merges, removes or authorizes discard of a checkout or branch. Retain the handoff for separately authorized integration and release.
+
 ### Lane metadata lifecycle
 
 Workflow children may declare a bounded `lane` object (`version`, `key`, optional

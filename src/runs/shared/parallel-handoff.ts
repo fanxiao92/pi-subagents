@@ -1,7 +1,8 @@
 import { withHandoffWriteLock, withRepositoryWorktreeLock } from "./worktree-lock.ts";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { writeAtomicJson } from "../../shared/atomic-json.ts";
+import { writeAtomicJson, writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import { stableJsonDigest } from "../../shared/launch-contract.ts";
 import { toolCall } from "../../shared/tool-call.ts";
 import type {
@@ -16,6 +17,7 @@ import type {
 	WorkflowLaneMetadata,
 } from "../../shared/types.ts";
 import type {
+	TaskWorktreeRequest,
 	WorktreeCleanupReport,
 	WorktreeDiff,
 	WorktreeSetup,
@@ -553,10 +555,14 @@ function writeParallelHandoffGroupUnlocked(input: {
 	cleanup?: WorktreeCleanupReport;
 	results: ParallelHandoffResult[];
 	laneBindings?: ParallelHandoffLaneBinding[];
+	taskWorktree?: ParallelHandoffGroup["taskWorktree"];
 	now?: number;
 }): ParallelHandoffReference {
 	const now = input.now ?? Date.now();
 	const existing = readParallelHandoffManifest(input.manifestPath);
+	if (existing && (input.taskWorktree || existing.groups[0]?.taskWorktree)) {
+		throw new Error("Cannot replace a task worktree ownership handoff");
+	}
 	if (existing && (existing.runId !== input.runId || existing.mode !== input.mode || existing.source !== input.source)) {
 		throw new Error(`Parallel handoff manifest belongs to a different run: ${input.manifestPath}`);
 	}
@@ -575,6 +581,7 @@ function writeParallelHandoffGroupUnlocked(input: {
 		stepIndex: input.stepIndex,
 		baseCommit: input.setup.baseCommit,
 		repoRoot: input.setup.cwd,
+		...(input.taskWorktree ? { taskWorktree: input.taskWorktree } : {}),
 		children: input.results.map((result, taskIndex) => {
 			const binding = bindingForTask(taskIndex);
 			const runId = optionalIdentity(result.runId ?? binding?.runId, `parallel handoff child ${taskIndex}.runId`);
@@ -664,8 +671,70 @@ function writeParallelHandoffGroupUnlocked(input: {
 			? { cleanupEligibility: cleanupEligibilityForEvidence(manifestWithoutEligibility) }
 			: {}),
 	};
-	writeAtomicJson(input.manifestPath, manifest);
+	if (input.taskWorktree) writePrivateAtomicJson(input.manifestPath, manifest);
+	else writeAtomicJson(input.manifestPath, manifest);
 	return referenceFor(input.manifestPath, manifest);
+}
+
+export function taskHandoffPath(commonDir: string, spec: string, task: string): string {
+	const base = path.join(commonDir, "pi-subagents");
+	const project = path.join(base, spec);
+	const manifestPath = parallelHandoffPath(project, task);
+	if (!pathInside(commonDir, manifestPath)) throw new Error("Invalid task ownership path");
+	for (const current of [base, project, path.dirname(manifestPath), manifestPath]) {
+		const entry = fs.lstatSync(current, { throwIfNoEntry: false });
+		if (entry && (current === manifestPath ? !entry.isFile() : !entry.isDirectory())) {
+			throw new Error("Task ownership path is invalid or redirected");
+		}
+	}
+	return manifestPath;
+}
+
+/** The handoff itself owns the grant. An interrupted parent is not evidence of writer exit. */
+export function claimTaskWorktree(commonDir: string, input: TaskWorktreeRequest, setup: WorktreeSetup, reused: boolean): () => void {
+	const { runId, parentSessionId, spec, task, cwd } = input;
+	const manifestPath = taskHandoffPath(commonDir, spec, task);
+	const writerId = randomUUID();
+	withHandoffWriteLock(manifestPath, () => {
+		const manifest = readParallelHandoffManifest(manifestPath);
+		const tree = setup.worktrees[0]!;
+		// A different linked checkout can occupy the very same path, branch and SHA.
+		const marker = fs.lstatSync(path.join(tree.path, ".git"), { bigint: true });
+		if (!marker.isFile() || !marker.ino) throw new Error("Cannot prove linked worktree ownership");
+		const checkoutId = `${marker.dev}:${marker.ino}:${marker.birthtimeNs}`;
+		if (!manifest && !reused) {
+			writeParallelHandoffGroupUnlocked({
+				manifestPath, runId, mode: "single", source: "foreground", cwd, stepIndex: 0, flatStartIndex: 0,
+				setup, diffs: [], results: [], taskWorktree: { spec, task, parentSessionId, checkoutId, writerId },
+			});
+			return;
+		}
+		const group = manifest?.groups[0];
+		const owner = group?.taskWorktree;
+		const recorded = group?.cleanup.tasks[0];
+		if (!reused || !manifest || manifest.mode !== "single" || manifest.source !== "foreground"
+			|| manifest.runId !== runId || manifest.cwd !== cwd || manifest.groups.length !== 1
+			|| !owner || owner.checkoutId !== checkoutId || owner.parentSessionId !== parentSessionId || owner.spec !== spec || owner.task !== task
+			|| group?.repoRoot !== setup.cwd || group.baseCommit !== setup.baseCommit || group.children.length
+			|| group.cleanup.state !== "partial" || group.cleanup.tasks.length !== 1 || !recorded || recorded.preserved !== true
+			|| recorded.provider !== "native" || recorded.index !== 0 || recorded.keptBranchTip || recorded.branch !== tree.branch
+			|| recorded.worktreeRemoved !== false || recorded.branchRemoved !== false
+			|| recorded.path !== tree.path || recorded.recordedBaseDir !== tree.recordedBaseDir) {
+			throw new Error("Task worktree ownership, base or branch mismatch; preserved for reconciliation");
+		}
+		if (owner.writerId !== null) throw new Error("Task worktree has an active or unknown writer");
+		owner.writerId = writerId;
+		manifest.updatedAt = Date.now();
+		writePrivateAtomicJson(manifestPath, manifest);
+	});
+	return () => withHandoffWriteLock(taskHandoffPath(commonDir, spec, task), () => {
+		const manifest = readParallelHandoffManifest(manifestPath);
+		const owner = manifest?.groups[0]?.taskWorktree;
+		if (!manifest || manifest.runId !== runId || owner?.writerId !== writerId) return;
+		owner.writerId = null;
+		manifest.updatedAt = Date.now();
+		writePrivateAtomicJson(manifestPath, manifest);
+	});
 }
 
 export function parallelHandoffPath(baseDir: string, runId?: string): string {
@@ -756,6 +825,9 @@ function discardPreservedWorktreesUnlocked(
 	const resolvedPath = path.resolve(manifestPath);
 	const manifest = readParallelHandoffManifest(resolvedPath);
 	if (!manifest) throw new Error(`Parallel handoff manifest not found: ${resolvedPath}`);
+	if (manifest.groups.some((group) => group.taskWorktree)) {
+		throw new Error("Task worktrees require separate verified release; ordinary discard is not permitted");
+	}
 	let attempted = 0;
 	for (const group of manifest.groups) {
 		const pending = group.cleanup.tasks.filter((task) => task.preserved && !isWorktreeCleanupTaskDone(task));
