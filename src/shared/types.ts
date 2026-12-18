@@ -508,6 +508,14 @@ export interface ParallelHandoffGroup {
 	children: ParallelHandoffChild[];
 	/** Optional launch identities for pending groups before child results settle. */
 	laneBindings?: ParallelHandoffLaneBinding[];
+	/** Explicit pre-launch task allocation. Only a returned write grant is reusable. */
+	taskWorktree?: {
+		spec: string;
+		task: string;
+		parentSessionId: string;
+		checkoutId: string;
+		writerId: string | null;
+	};
 	cleanup: {
 		state: "complete" | "partial";
 		tasks: ParallelHandoffCleanupTask[];
