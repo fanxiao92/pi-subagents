@@ -854,9 +854,30 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 
 	let visibleControlNotices = new Set<string>();
 	const activeHerdrRuns = () => projectActiveHerdrRuns(state);
+	// The result watcher acknowledges a native delivery before broadcasting its observation.
+	const canFinishRun = (id: string) => !state.asyncJobs.get(id)?.herdrTab || deliveredRunIds.has(id);
 	const herdrStatusBridge = registerHerdrStatusBridge({
 		events: pi.events,
+		canFinishRun,
 		getRuns: activeHerdrRuns,
+		// The tracker may see a terminal job before its result, or Pi may have queued the wake.
+		hasPendingWork: () => owedResultRunIds.size > 0 || completionNotifier.hasPendingDelivery()
+			|| supervisorChannel.pending.size > 0 || parentWake.isPending()
+			|| withLastUiContext(ctx => ctx.hasPendingMessages()) === true,
+		*getPendingDecisions() {
+			for (const request of supervisorChannel.pending.values()) {
+				if (state.asyncJobs.get(request.runId)?.herdrTab) {
+					yield { runId: request.runId };
+					continue;
+				}
+				// A Windows foreground ask detaches to let the parent answer. It never becomes an async job.
+				if (!request.turnId || !request.nativeSessionId || !state.foregroundControls.has(request.runId)) continue;
+				const child = state.foregroundRuns?.get(request.runId)?.children[request.childIndex];
+				if (child?.status === "detached" && child.agent === request.agent) {
+					yield { runId: request.runId, foreground: true };
+				}
+			}
+		},
 		getProjectPaneCount: () => [...(state.herdrProjectPanes?.values() ?? [])].filter((pane) => pane.state === "open").length,
 		async runHerdr(args) {
 			await pi.exec(process.env.HERDR_BIN || "herdr", [...args], { timeout: 5_000 });
@@ -880,10 +901,12 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		fleetStatus?.refresh();
 	};
 	const asyncCompleteHandler = (payload: unknown) => {
+		const id = (payload as { id?: string } | null)?.id ?? "";
+		if (!canFinishRun(id)) return;
 		handleComplete(payload);
 		// Detached-workflow reconciliation publishes the result, then ends the job
 		// with this event; the next status refresh sees it already terminal.
-		const job = state.asyncJobs.get((payload as { id?: string } | null)?.id ?? "");
+		const job = state.asyncJobs.get(id);
 		if (job && job.status !== "queued" && job.status !== "running"
 			&& fs.existsSync(resultFilePath(DIRS.results, job.asyncId))) holdOwedResult(job);
 		refreshResultDelivery();
@@ -1184,6 +1207,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 
 	pi.on("agent_settled", () => {
 		resumeWidgetsAfterCompaction();
+		herdrStatusBridge.agentSettled();
 		programStatus.agentSettled();
 	});
 

@@ -15,14 +15,14 @@ import {
 	createCompletionBatcher,
 	resolveCompletionBatchConfig,
 } from "./completion-batcher.ts";
-import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, type ChildWatchdogProgress, type ChildWatchdogWarningSummary, type ParallelHandoffReference, type ScheduleOrigin, type SubagentState } from "../../shared/types.ts";
+import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, type ChildWatchdogProgress, type ChildWatchdogWarningSummary, type ParallelHandoffReference, type ScheduleOrigin, type SingleResult, type SubagentState } from "../../shared/types.ts";
 import { safeTerminalText } from "../../shared/display-text.ts";
 import { COMPLETION_ACTION, type ParentWake } from "../../shared/parent-wake.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
 import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import { capSummaryOutputs } from "../shared/single-output.ts";
 import { formatParallelHandoffLines, parseKeptBranchLines, readKeptBranches, type KeptBranch } from "../shared/kept-branch-text.ts";
-import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
+import { matchesTabReceipt, type ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
 import { describeWorkflowResume } from "../../workflows/workflow-resume-claim.ts";
 import { isReusableWorkflowStopCause } from "../../workflows/workflow-stop-cause.ts";
 import { isStaleExtensionContextError } from "../../shared/extension-context.ts";
@@ -49,6 +49,7 @@ export type SubagentNotifyWatchdogBlocker = Pick<ChildWatchdogWarningSummary, "s
 
 export interface SubagentNotifyDetails {
 	workflowReceiptPath?: string;
+	nativeMachine?: SingleResult["nativeMachine"];
 	asyncDir?: string;
 	agent: string;
 	status: "completed" | "failed" | "paused" | "stopped";
@@ -102,6 +103,7 @@ export interface CompletionNotification {
 	stopped?: boolean;
 	turnBudgetExceeded?: boolean;
 	results?: Array<{
+		nativeMachine?: SingleResult["nativeMachine"];
 		runId?: string;
 		workflowKey?: string;
 		agent?: string;
@@ -345,7 +347,11 @@ function formatChildRun(child: { runId: string; workflowKey?: string; agent?: st
 }
 
 function formatCorrelationLines(details: SubagentNotifyDetails): string[] {
+	const machine = details.nativeMachine;
+	const receipt = machine?.receipt;
 	return [
+		receipt ? `Herdr run: ${boundedSafeText(receipt.runId)} · child ${boundedSafeText(receipt.nativeSessionId)} · request ${boundedSafeText(receipt.requestId)} (${receipt.state})` : undefined,
+		machine?.initialGit?.head && machine.finalGit?.head ? `Git HEAD: ${boundedSafeText(machine.initialGit.head)} -> ${boundedSafeText(machine.finalGit.head)}` : undefined,
 		details.asyncDir ? `Retention-managed async directory: ${boundedSafeText(details.asyncDir)}` : undefined,
 		details.workflowRunId ? `Workflow run: ${details.workflowRunId}` : undefined,
 		details.resumeNotice,
@@ -552,6 +558,7 @@ interface PendingCompletion {
 	sessionId: string;
 	completionOwnerId: unknown;
 	triggerTurn: boolean;
+	followUp: boolean;
 	resolve(accepted: boolean): void;
 }
 
@@ -659,6 +666,12 @@ export function unreplayedPendingNotices(entries: readonly NotifyEntry[]): Subag
 	return [...pending.values()];
 }
 
+// Pi starts the turn when idle, but queues native Tab results behind the current
+// operation when streaming. Replaying an unstarted wake must use the same route.
+function completionOptions(triggerTurn: boolean, followUp: boolean) {
+	return followUp ? { triggerTurn, deliverAs: "followUp" as const } : { triggerTurn };
+}
+
 const HELD_COMPLETION_ACTION = "The user stopped the parent turn. Report these results at the user's next prompt and do not resume the stopped task unless asked.";
 function sendCompletion(pi: Pick<ParentWake, "sendMessage" | "isHeld">, items: PendingCompletion[], unstartedWakes: string[], unansweredCompletions: Map<string, { reminded: boolean }>, updateSettleSubscription: () => void, queuedNotices: Map<string, SubagentNotifyMessage>): boolean {
 	if (items.length === 0) return true;
@@ -686,7 +699,7 @@ function sendCompletion(pi: Pick<ParentWake, "sendMessage" | "isHeld">, items: P
 		updateSettleSubscription();
 	}
 	try {
-		const appended = pi.sendMessage(message, { triggerTurn });
+		const appended = pi.sendMessage(message, completionOptions(triggerTurn, items.some(item => item.followUp)));
 		// A notice only appended (held, or joining another extension's starting wake) gets no message_start.
 		if (appended && tracked) unstartedWakes.splice(unstartedWakes.lastIndexOf(content), 1);
 		if (tracked && !unstartedWakes.includes(content)) queuedNotices.delete(content);
@@ -849,6 +862,7 @@ export function buildCompletionDetails(result: CompletionNotification): Subagent
 		status,
 		...(scheduleOrigin ? { scheduleOrigin } : {}),
 		...(workflowReceiptPath ? { workflowReceiptPath } : {}),
+		...(directChild?.nativeMachine?.receipt ? { nativeMachine: directChild.nativeMachine } : {}),
 		...(asyncDir ? { asyncDir } : {}),
 		...(result.source ? { source: result.source } : {}),
 		...(taskInfo ? { taskInfo } : {}),
@@ -869,7 +883,7 @@ export function buildCompletionDetails(result: CompletionNotification): Subagent
 
 export default function registerSubagentNotify(
 	pi: Pick<ExtensionAPI, "events"> & Partial<Pick<ExtensionAPI, "on" | "appendEntry">> & Pick<ParentWake, "sendMessage" | "isHeld">,
-	state: Pick<SubagentState, "currentSessionId" | "completionOwnerId">,
+	state: Pick<SubagentState, "currentSessionId" | "completionOwnerId"> & Partial<Pick<SubagentState, "asyncJobs">>,
 	options: RegisterSubagentNotifyOptions = {},
 ): CompletionNotifier {
 	const seen = new Map<string, number>();
@@ -904,9 +918,10 @@ export default function registerSubagentNotify(
 		const accepted: PendingCompletion[] = [];
 		const rejected: PendingCompletion[] = [];
 		for (const item of items) {
+			const receipt = item.details.nativeMachine?.receipt;
 			const owned = item.details.source === "foreground"
 				? item.sessionId === state.currentSessionId
-				: ownsResult(item.sessionId, item.completionOwnerId);
+				: ownsResult(item.sessionId, item.completionOwnerId) && (!receipt || receipt.parentSessionId === boundSessionId);
 			if (!owned) traceNotification(item.details.source === "foreground" ? "emit_foreground_session_mismatch" : "emit_not_owned", item.trace);
 			(owned ? accepted : rejected).push(item);
 		}
@@ -941,6 +956,7 @@ export default function registerSubagentNotify(
 		return batcher;
 	};
 
+	const isTabRun = (result: CompletionNotification) => !!state.asyncJobs?.get(result.id ?? result.runId ?? "")?.herdrTab;
 	const deliver = (result: CompletionNotification): Promise<boolean> => {
 		if (disposed || typeof result.sessionId !== "string") {
 			traceNotification(disposed ? "disposed" : "missing_session", result);
@@ -955,11 +971,19 @@ export default function registerSubagentNotify(
 			traceNotification("not_owned", result);
 			return Promise.resolve(false);
 		}
+		if (!matchesTabReceipt(result, boundSessionId)) {
+			traceNotification("not_owned", result);
+			return Promise.resolve(false);
+		}
 		if (result.intercomDelivered === true) {
 			traceNotification("intercom_delivered", result);
 			return Promise.resolve(true);
 		}
-		const key = buildCompletionKey(result, "notify");
+		// Only the runner publishes a Windows Tab's final result. Retries within that run
+		// are not separate delegations, even if observers report a different state.
+		const receipt = result.results?.length === 1 ? result.results[0]?.nativeMachine?.receipt : undefined;
+		const followUp = !!receipt || isTabRun(result);
+		const key = buildCompletionKey(followUp ? { sessionId: result.sessionId, id: result.id ?? result.runId } : result, "notify");
 		const seenAt = seen.get(key);
 		if (seenAt !== undefined && now() - seenAt <= ttlMs) {
 			traceNotification("deduped_ttl", result);
@@ -981,6 +1005,7 @@ export default function registerSubagentNotify(
 			sessionId: result.sessionId,
 			completionOwnerId: result.completionOwnerId,
 			triggerTurn: result.triggerTurn !== false && scheduledCompletionTriggersTurn(result.scheduleOrigin, details.status),
+			followUp,
 			resolve,
 		};
 		if (notificationDebug.enabled) item.trace = traceIdentity(result);
@@ -1004,6 +1029,9 @@ export default function registerSubagentNotify(
 		if (disposed || boundSessionId !== sessionId) return;
 		for (const message of messages) {
 			if (unstartedWakes.includes(message.content)) continue;
+			// A fork can have the same history but never owns the original Tab's result.
+			const runs = message.details?.runs;
+			if (Array.isArray(runs) && runs.some(run => run?.nativeMachine?.receipt && run.nativeMachine.receipt.parentSessionId !== sessionId)) continue;
 			const tracked = !pi.isHeld();
 			if (tracked) {
 				unstartedWakes.push(message.content);
@@ -1017,7 +1045,8 @@ export default function registerSubagentNotify(
 				if (!unstartedWakes.includes(message.content)) queuedNotices.delete(message.content);
 			};
 			try {
-				if (pi.sendMessage(message, { triggerTurn: true }) && tracked) release();
+				const followUp = Array.isArray(runs) && runs.some(run => run?.nativeMachine?.receipt || isTabRun(run));
+				if (pi.sendMessage(message, completionOptions(true, followUp)) && tracked) release();
 			} catch (error) {
 				console.error("Failed to resend a subagent completion notice recorded at the last shutdown; the next start retries it:", error);
 				if (tracked) {
@@ -1089,11 +1118,21 @@ export default function registerSubagentNotify(
 		}
 	};
 	const unsubscribeAsync = pi.events.on(SUBAGENT_ASYNC_COMPLETE_EVENT, (data) => {
-		if ((data as CompletionNotification).awaitedByWorkflow === true) return;
-		void deliver(data as CompletionNotification);
+		const result = data as CompletionNotification;
+		// The result watcher delivers Tab receipts directly. The public event is an observation,
+		// not authority to wake another parent or to claim an earlier request for the same run.
+		if (result.awaitedByWorkflow === true || result.results?.[0]?.nativeMachine?.receipt || isTabRun(result)) return;
+		void deliver(result);
 	});
 	const unsubscribeForeground = pi.events.on(SUBAGENT_FOREGROUND_COMPLETE_EVENT, (data) => {
-		void deliver(data as CompletionNotification);
+		const result = data as CompletionNotification;
+		if (result.results?.[0]?.nativeMachine?.receipt) {
+			// Detached foreground events address a child (run:index). Check that address before
+			// using the single Tab's run ID for the same receipt checks and follow-up as async.
+			if (result.source !== "foreground" || result.mode !== "single" || result.results.length !== 1
+				|| !result.runId || result.taskIndex !== 0 || result.id !== `${result.runId}:0`) return;
+			void deliver({ ...result, id: result.runId });
+		} else void deliver(result);
 	});
 
 	return {
