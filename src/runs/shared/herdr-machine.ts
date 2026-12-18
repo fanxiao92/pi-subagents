@@ -5,7 +5,8 @@ import type { ExternalProcessStatus, HerdrCoreLocalMachineReference, HerdrCoreRe
 import { getAgentDir, getProjectConfigDir } from "../../shared/utils.ts";
 import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS } from "./external-cli-contract.ts";
 import type { runExternalCli } from "./external-cli-runner.ts";
-import { herdrLocalEnv, parseHerdrEndpoint } from "./herdr-connection.ts";
+import { herdrLocalEnv, parseHerdrEndpoint, SocketRpcClient } from "./herdr-connection.ts";
+import { parseHerdrSessionSnapshot } from "./herdr-pane-host.ts";
 import { REX_LOCAL_MACHINE, resolveLocalLaunchCwd, resolveRexLocalPlacement } from "./rex-machine.ts";
 export { shellQuoteRemote as shellQuote } from "./herdr-connection.ts";
 
@@ -266,6 +267,74 @@ function herdrSavedPlacement(input: ResolveHerdrMachinePlacementInput, catalog: 
 		},
 		...(settings?.env ? { env: settings.env } : {}),
 	};
+}
+
+function uniqueSnapshotEntry(entries: unknown, key: string, id: unknown): Record<string, unknown> | undefined {
+	if (!Array.isArray(entries) || typeof id !== "string" || !id.trim()) return undefined;
+	const matches = entries.filter((entry): entry is Record<string, unknown> => entry?.[key] === id);
+	return matches.length === 1 ? matches[0] : undefined;
+}
+
+// The Herdr Pi integration reports the session file when persisted, otherwise the native id.
+// Both indexes must agree and neither may associate that session with a second terminal.
+function confirmsParentPi(entries: unknown, pane: Record<string, unknown>, kind: "path" | "id", value: string): boolean {
+	const parent = uniqueSnapshotEntry(entries, "pane_id", pane.pane_id);
+	if (!parent || parent.agent !== "pi" || parent.workspace_id !== pane.workspace_id || parent.tab_id !== pane.tab_id
+		|| uniqueSnapshotEntry(entries, "terminal_id", pane.terminal_id) !== parent) return false;
+	const matches = (entries as Record<string, unknown>[]).filter((entry) => {
+		const ref = entry?.agent_session as Record<string, unknown> | undefined;
+		return ref?.kind === kind && ref.value === value;
+	});
+	const session = parent.agent_session as Record<string, unknown> | undefined;
+	return matches.length === 1 && matches[0] === parent && session?.source === "herdr:pi" && session.agent === "pi";
+}
+
+/** Read-only Windows diagnostics, never a placement or a fallback to another terminal. */
+export async function windowsHerdrPreflightError(input: { cwd: string; stepCwd?: string; sessionId?: string; sessionFile: string | null }): Promise<string> {
+	const { cwd, stepCwd, sessionId, sessionFile } = input;
+	const env = process.env;
+	const { HERDR_WORKSPACE_ID: workspaceId, HERDR_TAB_ID: tabId, HERDR_PANE_ID: paneId } = env;
+	if (env.HERDR_ENV !== "1" || !paneId?.trim()) return "Start Pi inside a Herdr TUI pane.";
+	const invalidParent = "Cannot confirm the parent workspace, tab, pane and terminal. Restart Pi in the intended Herdr pane.";
+	if (!workspaceId?.trim() || !tabId?.trim()) return invalidParent;
+	const invalidCwd = "Set cwd to an existing local directory on this machine.";
+	// Reject UNC/device names and drive-relative paths before any filesystem access.
+	if (!/^[A-Za-z]:[\\/]/u.test(cwd) || (stepCwd !== undefined && (!stepCwd.trim() || /^(?:[\\/]{2}|[A-Za-z]:(?![\\/]))/u.test(stepCwd.trim())))) return invalidCwd;
+	try {
+		if (!/^[A-Za-z]:[\\/]/u.test(resolveLocalLaunchCwd(cwd, stepCwd))) return invalidCwd;
+	} catch { return invalidCwd; }
+	// Herdr 0.9.5's snapshot has no session name. Accept only its standard session socket layout.
+	const socket = env.HERDR_SOCKET_PATH, session = env.HERDR_SESSION;
+	const directory = socket && path.dirname(socket);
+	const named = directory && path.basename(path.dirname(directory)) === "sessions";
+	if (!socket || !directory || !/^[A-Za-z]:[\\/]/u.test(socket) || CONTROL_CHARS.test(socket)
+		|| path.basename(socket) !== "herdr.sock" || /(?:^|[\\/])\.{1,2}[\\/]/u.test(socket)
+		|| (session && session !== "default"
+			? !/^[A-Za-z0-9._-]{1,64}$/u.test(session) || !named || path.basename(directory) !== session
+			: named)) {
+		return "Cannot confirm the Herdr session and socket. Restart Pi in that session without a socket override.";
+	}
+	try {
+		const client = new SocketRpcClient(`\\\\.\\pipe\\${socket}`);
+		const snapshot = parseHerdrSessionSnapshot(await client.call("session.snapshot"));
+		if (snapshot.version !== "0.9.5" || snapshot.protocol !== 22) return "Incompatible server. Use Herdr TUI 0.9.5 (protocol 22) for Windows preflight.";
+		const pane = uniqueSnapshotEntry(snapshot.panes, "pane_id", paneId);
+		if (!uniqueSnapshotEntry(snapshot.workspaces, "workspace_id", workspaceId)
+			|| uniqueSnapshotEntry(snapshot.tabs, "tab_id", tabId)?.workspace_id !== workspaceId
+			|| !pane || pane.workspace_id !== workspaceId || pane.tab_id !== tabId
+			|| uniqueSnapshotEntry(snapshot.panes, "terminal_id", pane.terminal_id) !== pane) {
+			return invalidParent;
+		}
+		const kind = sessionFile && path.isAbsolute(sessionFile) ? "path" : "id";
+		const value = kind === "path" ? sessionFile : sessionId;
+		if (!value?.trim() || !confirmsParentPi(snapshot.panes, pane, kind, value) || !confirmsParentPi(snapshot.agents, pane, kind, value)) {
+			return "Cannot confirm a unique parent Pi session. Check the Herdr Pi integration and reopen the intended session.";
+		}
+	} catch {
+		return "Cannot read the local Herdr server snapshot. Reconnect to the session and restart Pi there.";
+	}
+	// A control snapshot proves neither launch support nor ownership of a per-run bridge.
+	return "The Windows Herdr launcher and private Pi bridge are unavailable in this build. Use a build supporting both before retrying.";
 }
 
 /** Resolves `machine: "local"` inside a Herdr pane: records the server drawing this Pi (confirmed to know this pane) and the real launch directory. */

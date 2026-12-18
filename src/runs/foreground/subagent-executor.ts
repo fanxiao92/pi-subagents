@@ -121,7 +121,8 @@ import { inspectSubagentStatus } from "../background/run-status.ts";
 import { getExternalJobProvider } from "../../api/external-job-provider.ts";
 import { externalJobFollowUpRequestDigest, externalJobFollowUpRequestId, externalJobFollowUpRunId, externalJobPromptDigest, externalJobStableJson } from "../shared/external-job-runner.ts";
 import { externalCliReceiptMetadata, normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
-import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement } from "../shared/herdr-machine.ts";
+import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement, windowsHerdrPreflightError } from "../shared/herdr-machine.ts";
+import { resolvePermissionRules } from "../shared/permissions.ts";
 import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
 import { handleMissionAction, MISSION_ACTIONS } from "../../missions/actions.ts";
@@ -2893,7 +2894,14 @@ function workflowValidationOptions(deps: ExecutorDeps, params: SubagentParamsLik
 	};
 }
 
-function canonicalizeExecutionParams(params: SubagentParamsLike, agents: AgentConfig[], diagnostics: AgentDiscoveryDiagnostic[] | undefined, context: UnknownAgentDiagnosticContext): { params?: SubagentParamsLike; error?: string } {
+const MISSING_HERDR_PARENT = "Cannot identify the parent Pi session. Restart Pi inside a Herdr TUI pane.";
+
+function requestsWindowsHerdr(machine: string | undefined): boolean {
+	return process.platform === "win32" && machine?.trim() === "local"
+		&& (process.env.HERDR_ENV === "1" || !(process.env.HC_TERMINAL_ID || process.env.REX_SESSION || process.env.REX_BLOCK));
+}
+
+function canonicalizeExecutionParams(params: SubagentParamsLike, agents: AgentConfig[], diagnostics: AgentDiscoveryDiagnostic[] | undefined, context: UnknownAgentDiagnosticContext): { params?: SubagentParamsLike; error?: string; windowsHerdr?: AgentConfig } {
 	const resolve = (name: string, location?: string): { name?: string; error?: string } => {
 		const result = canonicalizeAgentName(name, agents, diagnostics, context);
 		return result.error && location ? { error: `${result.error} (${location})` } : result;
@@ -2905,7 +2913,13 @@ function canonicalizeExecutionParams(params: SubagentParamsLike, agents: AgentCo
 		const agent = agents.find((candidate) => candidate.name === result.name);
 		if (params.extensionBindings !== undefined && (agent?.runner?.type === "external-cli" || agent?.runner?.type === "external-job")) return { error: `extensionBindings is not supported for runner.type='${agent.runner.type}'.` };
 		const machineError = agent ? formatHerdrMachineRunnerUnsupported({ machine: params.machine ?? agent.machine, agentName: agent.name, runnerType: agent.runner?.type, adapter: agent.runner?.type === "external-cli" ? agent.runner.adapter : undefined, worktree: params.worktree }) : undefined;
-		if (machineError) return { error: machineError };
+		if (machineError) {
+			// Diagnose only the rejected Windows TUI request. Keep the runner and placement guards intact.
+			if (agent && requestsWindowsHerdr(params.machine ?? agent.machine) && (agent.runner?.type ?? "pi") === "pi" && !params.worktree) {
+				return { error: machineError, windowsHerdr: agent };
+			}
+			return { error: machineError };
+		}
 	}
 	if (params.extensionBindings !== undefined) {
 		try {
@@ -7253,15 +7267,15 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const directParams = requestParams;
 		// With a machine, cwd names a directory on that machine: keep it out of every local path resolution.
 		// Placement can also come from the agent's frontmatter or settings override, so the agent is resolved first (discovery is fingerprint-cached).
-		const placedByAgent = (): boolean => {
-			if (directParams.machine !== undefined || directParams.cwd === undefined || typeof directParams.agent !== "string") return false;
+		const agentMachine = (): string | undefined => {
+			if (typeof directParams.agent !== "string") return undefined;
 			try {
-				return resolveAgentName(directParams.agent, deps.discoverAgents(ctx.cwd, resolveExecutionAgentScope(directParams.agentScope)).agents).agent?.machine !== undefined;
+				return resolveAgentName(directParams.agent, deps.discoverAgents(ctx.cwd, resolveExecutionAgentScope(directParams.agentScope)).agents).agent?.machine;
 			} catch {
-				return false; // Discovery errors surface from the launch path itself.
+				return undefined; // Discovery errors surface from the launch path itself.
 			}
 		};
-		const remotePlacement = directParams.action === undefined && (directParams.machine !== undefined || placedByAgent());
+		const remotePlacement = directParams.action === undefined && (directParams.machine !== undefined || (directParams.cwd !== undefined && agentMachine() !== undefined));
 		const requestedCwd = remotePlacement ? undefined : directParams.cwd;
 		const requestCwd = remotePlacement ? ctx.cwd : resolveRequestedCwd(ctx.cwd, directParams.cwd);
 		const paramsWithResolvedCwd = directParams.cwd === undefined
@@ -7282,6 +7296,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					? normalizeParentModel(ctx.model)
 					: rememberParentModel(deps.state, requestSessionId, ctx.model);
 		} catch (error) {
+			if (!action && !requestPiSessionId && process.platform === "win32" && requestsWindowsHerdr(directParams.machine ?? agentMachine())) {
+				return buildRequestedModeError(directParams, MISSING_HERDR_PARENT);
+			}
 			if (action?.toLowerCase() !== "doctor" && action?.toLowerCase() !== "guide") throw error;
 			requestParentModel = normalizeParentModel(ctx.model);
 		}
@@ -8039,6 +8056,25 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const discoveredAgents = discovered.agents;
 		const unknownAgentDiagnosticContext = diagnosticContextFromDiscovery(discovered, effectiveCwd, scope);
 		const canonicalParams = canonicalizeExecutionParams(effectiveParams, discoveredAgents, discovered.agentDiagnostics, unknownAgentDiagnosticContext);
+		if (canonicalParams.windowsHerdr) {
+			const agent = canonicalParams.windowsHerdr;
+			if (!requestPiSessionId?.trim()) return buildRequestedModeError(effectiveParams, MISSING_HERDR_PARENT);
+			const refuse = (reason: string) => buildRequestedModeError(effectiveParams, `Machine 'local' on Windows: ${reason}`);
+			if (effectiveParams.worktree ?? deps.config.worktree) return refuse("Managed worktrees cannot be combined with placement. Supply an existing checkout as cwd instead.");
+			if (resolvePermissionRules(deps.config.permissions, agent.permissions)) return refuse("Pane placement cannot enforce permission rules. Use an unplaced native Pi child.");
+			if (agent.extensions?.length || effectiveParams.extensionBindings || [retainedRequiredExtensions, deps.childRuntime?.requiredExtensions, resolveRequiredChildExtensions(requestPiSessionId)].some(hasMandatoryRequiredChildExtensions)) {
+				return refuse("Pane placement cannot transfer local extensions or bindings. Use an unplaced native Pi child.");
+			}
+			if (depth > 0 || deps.childRuntime?.fanoutChild || inheritedNestedRoute(deps)) return refuse("Nested delegation cannot use pane placement. Request it from the root Pi session.");
+			const context = resolveAgentDefaultContextPolicy({ ...effectiveParams, agent: agent.name }, discoveredAgents, deps.config.defaultSubagentContext, canPreferFork(ctx.sessionManager));
+			if ("error" in context || context.usesFork) return refuse("A new pane requires fresh context; fork is unsupported.");
+			if (effectiveParams.fast ?? agent.fast) return refuse("Pane placement cannot forward Fast mode. Set fast: false or use an unplaced child.");
+			if (resolveEffectiveOutputSchema(agent, effectiveParams.outputSchema)) return refuse("Pane placement cannot enforce outputSchema. Use an unplaced native Pi child.");
+			if (agent.mcpDirectTools?.length) return refuse("Pane placement cannot transfer MCP direct tools. Use an unplaced native Pi child.");
+			if (agent.launcher || effectiveParams.requireLauncher) return refuse("A background runner launcher cannot wrap a pane. Use an unplaced background child.");
+			if (runToolBudget.toolBudget || configToolBudget.toolBudget || agent.toolBudget) return refuse("Pane placement cannot enforce tool budgets. Use an unplaced native Pi child.");
+			return refuse(await windowsHerdrPreflightError({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile }));
+		}
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
 		effectiveParams = canonicalParams.params!;
 		if (effectiveParams.worktree === undefined && deps.config.worktree !== undefined) {
