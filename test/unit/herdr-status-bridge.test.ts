@@ -346,6 +346,62 @@ describe("Herdr status bridge", () => {
 		bridge.dispose();
 	});
 
+	it("ignores a stale completion observation while the tracked Tab still owes its result", () => {
+		const events = new FakeEvents();
+		const releases: unknown[] = [];
+		events.on("herdr:busy", data => { if (!(data as { active: boolean }).active) releases.push(data); });
+		let delivered = false;
+		const bridge = registerHerdrStatusBridge({
+			events, env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			canFinishRun: id => id === "run" && delivered,
+			runHerdr: () => {}, refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [{ id: "run" }] });
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "run", success: true });
+		bridge.agentSettled();
+		assert.equal(releases.length, 0);
+		delivered = true;
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "run", success: true });
+		assert.equal(releases.length, 1);
+		bridge.dispose();
+	});
+
+	it("keeps the busy hold through queued delivery and automatic turns until the parent settles", async () => {
+		const events = new FakeEvents();
+		const timers = new FakeIntervals();
+		const commands: string[][] = [];
+		let holds = 0;
+		events.on("herdr:busy", data => { holds += (data as { active: boolean }).active ? 1 : -1; });
+		let pending = true;
+		const bridge = registerHerdrStatusBridge({
+			events, timers: timers.timers,
+			env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getRuns: () => [], hasPendingWork: () => pending,
+			runHerdr: args => { commands.push([...args]); },
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [{ id: "first" }, { id: "second" }] });
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "second" });
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "second" });
+		assert.equal(holds, 1);
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "first" });
+		await bridge.flush();
+		assert.equal(holds, 1, "the last result is still in Pi's queue");
+		assert.ok(commands.at(-1)?.includes("summary=⏳ Parent follow-up pending"));
+		assert.ok(!commands.at(-1)?.some(arg => arg.startsWith("blocked=")), "a user prompt keeps its own label");
+		bridge.agentStarted();
+		timers.fireAll();
+		bridge.agentSettled();
+		assert.equal(holds, 1, "another input or decision is still pending");
+		pending = false;
+		bridge.agentSettled();
+		await bridge.flush();
+		assert.equal(holds, 0);
+		assert.equal(timers.pendingCount(), 0);
+		assert.ok(commands.at(-1)?.includes("--clear-state-labels"));
+		bridge.dispose();
+		assert.equal(holds, 0);
+	});
+
 	it("never raises Herdr's human-blocked state for child attention", async () => {
 		const events = new FakeEvents();
 		const commands: string[][] = [];
@@ -372,6 +428,39 @@ describe("Herdr status bridge", () => {
 		assert.ok(commands.at(-1)?.includes("summary=⏳ 2 subagents (reviewer, worker) ⚠"));
 		assert.deepEqual(blockedEvents, []);
 
+		bridge.dispose();
+	});
+
+	it("raises one human block only for an unanswered decision at parent settlement, independent of busy siblings", () => {
+		const events = new FakeEvents();
+		const blocks: boolean[] = [];
+		let busy = 0;
+		events.on("herdr:blocked", data => blocks.push((data as { active: boolean }).active));
+		events.on("herdr:busy", data => { busy += (data as { active: boolean }).active ? 1 : -1; });
+		let pending = true;
+		const bridge = registerHerdrStatusBridge({
+			events, env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getPendingDecisions: () => pending ? [{ runId: "ask" }] : [],
+			runHerdr: () => {}, refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: true, runs: [{ id: "ask" }, { id: "peer" }] });
+		bridge.agentStarted();
+		assert.deepEqual(blocks, [], "the parent gets to answer first");
+		bridge.agentSettled();
+		bridge.agentSettled();
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "peer" });
+		assert.deepEqual(blocks, [true]);
+		assert.equal(busy, 1);
+		bridge.agentStarted();
+		assert.deepEqual(blocks, [true, false]);
+		pending = false;
+		bridge.agentSettled();
+		assert.deepEqual(blocks, [true, false]);
+		pending = true;
+		bridge.agentSettled();
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "ask" });
+		assert.deepEqual(blocks, [true, false, true, false]);
+		assert.equal(busy, 0);
 		bridge.dispose();
 	});
 
