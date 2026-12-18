@@ -2,6 +2,7 @@ import { ownsRun } from "../shared/run-ownership.ts";
 import { inheritedSessionIds } from "../../shared/session-succession.ts";
 import { OWNING_SESSION_COMPLETION_OWNER } from "../../shared/completion-owner.ts";
 import type { SubagentState } from "../../shared/types.ts";
+import type { CompletionNotification } from "./notify.ts";
 import { checkRecordedPidLiveness, isRecordedPid } from "./stale-run-reconciler.ts";
 
 type ResultDeliveryState = Pick<SubagentState, "currentSessionId" | "completionOwnerId">;
@@ -15,6 +16,16 @@ export interface ResultDeliveryOwnership {
 	 */
 	deliveryOwnerId(sessionId: string | undefined, completionOwnerId: string | null | undefined, ownerProcess: unknown, parentWorkflowRunId: unknown): string | null | undefined;
 	claimedSessionIds(): readonly string[];
+}
+
+/** A session file can be inherited. A Windows Tab receipt also requires the original Pi UUID. */
+export function matchesTabReceipt(result: CompletionNotification, parentId: string | null | undefined): boolean {
+	const receipt = result.results?.length === 1 ? result.results[0]?.nativeMachine?.receipt : undefined;
+	if (!receipt) return true;
+	return !!parentId && receipt.parentSessionId === parentId
+		&& !!receipt.runId && receipt.runId === (result.id ?? result.runId) && (result.runId == null || receipt.runId === result.runId)
+		&& !!receipt.nativeSessionId && receipt.nativeSessionId !== parentId && !!receipt.requestId
+		&& (!result.success || (receipt.state === "settled" && receipt.acceptanceObserved === true));
 }
 
 // A dead process cannot come back, so only that verdict is kept.

@@ -325,6 +325,34 @@ describe("result watcher", () => {
 		}
 	});
 
+	it("keeps a Windows result for the exact parent Pi even when a different UUID owns the same file", async () => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-tab-"));
+		const state = createState();
+		state.currentSessionId = "parent-file";
+		state.supervisorOwnerSessionId = "different";
+		const events: string[] = [];
+		const watcher = createResultWatcher({ events: { on: () => () => {}, emit(name) { events.push(name); } } }, state, resultsDir, 60_000);
+		try {
+			const resultPath = path.join(resultsDir, "tab-run.json");
+			const receipt = { parentSessionId: "original", runId: "tab-run", nativeSessionId: "child", requestId: "1_a123456789", state: "settled", acceptanceObserved: true };
+			writeIndexedResult(resultPath, { id: receipt.runId, sessionId: state.currentSessionId, state: "complete", success: true,
+				results: [{ agent: "reviewer", success: true, nativeMachine: { provider: "herdr", machineId: "local", receipt } }] });
+			await watcher.deliverPendingResults();
+			assert.deepEqual(events, []);
+			assert.ok(fs.existsSync(resultPath));
+			assert.equal(watcher.hasPendingResults(), false);
+			state.supervisorOwnerSessionId = "original";
+			watcher.transitionResultDelivery();
+			assert.equal(watcher.hasPendingResults(), true);
+			await watcher.deliverPendingResults();
+			assert.deepEqual(events, [SUBAGENT_ASYNC_COMPLETE_EVENT]);
+			assert.equal(fs.existsSync(resultPath), false);
+		} finally {
+			watcher.stopResultWatcher();
+			fs.rmSync(resultsDir, { recursive: true, force: true });
+		}
+	});
+
 	it("delivers a result once when the Pi process that launched it has exited, and keeps one from a live Pi", async () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-dead-owner-"));
 		try {

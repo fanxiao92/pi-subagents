@@ -41,6 +41,12 @@ export interface HerdrStatusBridgeOptions {
 	env?: Record<string, string | undefined>;
 	/** Current authoritative active-run projection, used before TTL refresh. */
 	getRuns?: () => Iterable<HerdrStatusRun>;
+	/** A completion observation must not settle a tracked Tab ahead of its runner. */
+	canFinishRun?: (id: string) => boolean;
+	/** A finished child can still owe the parent a notice, queued turn or decision. */
+	hasPendingWork?: () => boolean;
+	/** Native requests that expect a reply, not child activity or progress messages. */
+	getPendingDecisions?: () => Iterable<{ runId: string }>;
 	/** Current project panes opened by this Pi session. Views are excluded. */
 	getProjectPaneCount?: () => number;
 	runHerdr: (args: readonly string[]) => void | Promise<void>;
@@ -62,6 +68,7 @@ export interface HerdrStatusBridge {
 	sessionStarted(input: { hasUI: boolean; runs: Iterable<HerdrStatusRun> }): void;
 	syncRuns(): void;
 	agentStarted(): void;
+	agentSettled(): void;
 	flush(): Promise<void>;
 	dispose(): void;
 }
@@ -137,14 +144,15 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	const refreshMs = options.refreshMs ?? DEFAULT_REFRESH_MS;
 	const timers = options.timers ?? { setInterval, clearInterval };
 	const runs = new Map<string, HerdrStatusRun>();
-	// Child attention is addressed to the parent agent, so it only adds ⚠ to the
-	// metadata label and never raises Herdr's human-blocked state.
+	// Child attention is for the parent. Only an unanswered decision at settlement
+	// is waiting on the user, as in the Program Status projection.
 	const attentionRuns = new Set<string>();
 	const acknowledgedAttention = new Set<string>();
 	const subscriptions: Array<() => void> = [];
 	let rootSession = false;
 	let published = false;
 	let busyRaised = false;
+	let blockedRaised = false;
 	let busyLabel: string | undefined;
 	let disposed = false;
 	let pendingReport: readonly string[] | undefined;
@@ -160,6 +168,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	const activeTaskLabel = (): string | undefined => [...runs.values()].reverse().find((run) => run.taskLabel)?.taskLabel;
 
 	const label = (includeAttention = false): string => {
+		if (runs.size === 0) return "⏳ Parent follow-up pending";
 		const agents = activeAgentNames();
 		const activeCount = activeSubagentCount();
 		const who = agents.length > 0
@@ -174,7 +183,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	};
 
 	const titleSuffix = (): string | undefined => {
-		if (runs.size === 0) return undefined;
+		if (runs.size === 0) return "⏳";
 		return `⏳${activeSubagentCount()}${attentionRuns.size > 0 ? "⚠" : ""}`;
 	};
 
@@ -200,9 +209,9 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 
 	const publish = (): void => {
 		if (!enabled || !rootSession || disposed || !paneId) return;
-		if (runs.size === 0 && !published) return;
+		if (!busyRaised && !published) return;
 		const seq = String(nextMetadataReportSeq());
-		if (runs.size === 0) {
+		if (!busyRaised) {
 			published = false;
 			enqueue([
 				"pane", "report-metadata", paneId,
@@ -235,18 +244,28 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	};
 
 	const syncRefreshTimer = (): void => {
-		if (runs.size > 0 && refreshMs > 0 && !refreshTimer) {
+		if (busyRaised && refreshMs > 0 && !refreshTimer) {
 			refreshTimer = timers.setInterval(() => refresh(), refreshMs);
 			refreshTimer.unref?.();
-		} else if ((runs.size === 0 || refreshMs <= 0) && refreshTimer) {
+		} else if ((!busyRaised || refreshMs <= 0) && refreshTimer) {
 			timers.clearInterval(refreshTimer);
 			refreshTimer = undefined;
 		}
 	};
 
-	const syncBusy = (): void => {
+	const hasDecision = () => {
+		for (const request of options.getPendingDecisions?.() ?? []) if (runs.has(request.runId)) return true;
+		return false;
+	};
+	const setBlocked = (active: boolean) => {
+		if (active === blockedRaised) return;
+		blockedRaised = active;
+		options.events.emit("herdr:blocked", active ? { active, label: "Waiting for a reply" } : { active });
+	};
+	const syncBusy = (releasing = false): void => {
 		if (!enabled || !rootSession || disposed) return;
-		if (runs.size > 0) {
+		if (blockedRaised && (releasing || !hasDecision())) setBlocked(false);
+		if (!releasing && (runs.size > 0 || options.hasPendingWork?.())) {
 			const text = label();
 			if (busyRaised && busyLabel === text) return;
 			if (busyRaised) options.events.emit("herdr:busy", { active: false });
@@ -333,7 +352,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 		subscribe(SUBAGENT_ASYNC_COMPLETE_EVENT, (data) => {
 			if (!rootSession) return;
 			const id = completedRunId(data);
-			if (!id || !runs.delete(id)) return;
+			if (!id || options.canFinishRun?.(id) === false || !runs.delete(id)) return;
 			acknowledgedAttention.delete(id);
 			attentionRuns.delete(id);
 			syncBusy();
@@ -350,8 +369,16 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 
 	return {
 		agentStarted() {
+			setBlocked(false);
 			for (const id of attentionRuns) acknowledgedAttention.add(id);
 			clearAttention();
+		},
+		agentSettled() {
+			if (disposed || !busyRaised) return;
+			if (runs.size) return setBlocked(hasDecision());
+			syncBusy();
+			syncRefreshTimer();
+			if (!busyRaised) publish();
 		},
 		sessionStarted({ hasUI, runs: restoredRuns }) {
 			if (!enabled || disposed || hasUI !== true) return;
@@ -370,7 +397,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			clearAttention();
 			acknowledgedAttention.clear();
 			runs.clear();
-			syncBusy();
+			syncBusy(true);
 			syncRefreshTimer();
 			publish();
 			for (const unsubscribe of subscriptions) unsubscribe();
