@@ -273,7 +273,8 @@ export default function(pi) {
 		assert.equal(agent.agent, "pi");
 		return agent.interactive_ready && ["idle", "done"].includes(agent.agent_status);
 	};
-	if (parallel) await until(() => ready(owner), "ready parent");
+	// agent.wait can observe idle before Herdr will accept the first interactive prompt.
+	await until(() => ready(owner), "ready parent");
 	await rpc.call("agent.prompt", { target: pane, text: parallel ? "Delegate both changes together." : "Delegate one evidence check." });
 	let samples = 0;
 	const result = await until(async () => {
@@ -452,6 +453,7 @@ export default function(pi) {
 	assert.equal(machine.receipt.runId, events[0].id);
 	assert.equal(machine.receipt.acceptanceObserved, true);
 	// A terminal id or idle state alone doesn't prove that the retained Pi is interactive.
+	await until(() => ready(pi), "interactive child");
 	await rpc.call("agent.prompt", { target: pi.pane_id, text: `Confirm ${followUp}` });
 	await until(() => fs.existsSync(reply), "interactive child follow-up");
 	assert.equal(fs.readFileSync(reply, "utf8"), "seen");
