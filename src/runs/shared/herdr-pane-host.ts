@@ -64,7 +64,7 @@ export async function retainedWindowsTab(connection: HerdrForwardedConnection, o
 	});
 }
 
-function provisionHerdrOwnedPane(connection: HerdrForwardedConnection, machine: HerdrPlacementMachine, runId: string, runtimeDir: string, environment?: Record<string, string>): Promise<PlacementOwnedPane> {
+function withHerdrOwnedPane<T>(connection: HerdrForwardedConnection, machine: HerdrPlacementMachine, runId: string, runtimeDir: string, environment: Record<string, string> | undefined, use: (pane: PlacementOwnedPane) => Promise<T>): Promise<T> {
 	if (process.platform === "win32" && !("target" in machine)) {
 		const parent = machine.windowsParent;
 		if (!parent) throw new Error("Missing Windows Herdr parent identity.");
@@ -81,10 +81,13 @@ function provisionHerdrOwnedPane(connection: HerdrForwardedConnection, machine: 
 			const { tabId, paneId } = parseHerdrCreated(reply, "tab_created");
 			if (idOf(reply.tab, "workspace_id") !== workspaceId || idOf(reply.root_pane, "workspace_id") !== workspaceId || idOf(reply.root_pane, "tab_id") !== tabId
 				|| list(snapshot, "tabs").some(tab => idOf(tab, "tab_id") === tabId) || list(snapshot, "panes").some(pane => idOf(pane, "pane_id") === paneId)) throw new Error("Windows Herdr did not confirm a new parent workspace Tab.");
-			return { workspaceId, tabId, paneId, terminalId: idOf(reply.root_pane, "terminal_id") };
+			// A second tab.create can leave the first Windows shell busy. Hold the workspace
+			// lock through agent.start, never through the Pi handshake, prompt or turn.
+			return use({ workspaceId, tabId, paneId, terminalId: idOf(reply.root_pane, "terminal_id") });
 		});
 	}
-	return provisionHerdrPane(connection.client, machine.cwd, runId, runtimeDir, environment, "target" in machine ? herdrPaneAllocationKey(machine.target, connection.endpoint.session, machine.cwd) : JSON.stringify(["local", machine.socket, connection.endpoint.session, machine.cwd])); }
+	return provisionHerdrPane(connection.client, machine.cwd, runId, runtimeDir, environment, "target" in machine ? herdrPaneAllocationKey(machine.target, connection.endpoint.session, machine.cwd) : JSON.stringify(["local", machine.socket, connection.endpoint.session, machine.cwd])).then(use);
+}
 function asHerdrMachine(machine: PlacementMachineReference): HerdrPlacementMachine { if (machine.provider !== "herdr") throw new Error("The Herdr pane host only places runs on Herdr machines."); return machine; }
 
 /** `machine: "local"` in Herdr: the recorded server on this machine, confirmed by socket and session, reached without SSH. */
@@ -143,7 +146,13 @@ async function closeOwnedHerdrPane(connection: HerdrForwardedConnection, owned: 
 export const herdrPaneHost = {
 	connect(machine) { const herdr = asHerdrMachine(machine); return "target" in herdr ? connectHerdrMachine(herdr) : connectLocalHerdrMachine(herdr); },
 	sessionOf(connection) { return connection.endpoint.session; },
-	async launch(connection, machine, runId, runtimeDir, request, onPane, options) { const owned = await provisionHerdrOwnedPane(connection, asHerdrMachine(machine), runId, runtimeDir, request.environment); await onPane(owned); const { terminalId } = await startHerdrAgent(connection, owned, request.kind, request.name, request.args, options); return { owned, terminalId }; },
+	async launch(connection, machine, runId, runtimeDir, request, onPane, options) {
+		return withHerdrOwnedPane(connection, asHerdrMachine(machine), runId, runtimeDir, request.environment, async owned => {
+			await onPane(owned);
+			const { terminalId } = await startHerdrAgent(connection, owned, request.kind, request.name, request.args, options);
+			return { owned, terminalId };
+		});
+	},
 	async prompt(connection, identity, text, options: PlacementPromptOptions = {}) {
 		// Herdr registers a started agent's name asynchronously, so a prompt right after start can be refused; a refused prompt was not delivered.
 		const clock = options.clock ?? { now: () => Date.now(), wait: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)) }, deadline = clock.now() + (options.timeoutMs ?? 20_000), pollMs = options.pollMs ?? 100;
@@ -185,7 +194,7 @@ export class HerdrPlacedRunOwner<M extends HerdrPlacementMachine = HerdrMachineR
 		const access = herdrAccess(machine), runtimeDir = await createPlacedRuntimeDir(access, "target" in machine || access.windowsLocal ? runId : hashedRuntimeDirName(runId)); let connection: HerdrForwardedConnection | undefined;
 		try { connection = await herdrPaneHost.connect(machine); const owner = new HerdrPlacedRunOwner(machine, runId, runtimeDir, connection, access); await beforePane?.(owner); return owner; } catch (error) { const cleanupErrors: unknown[] = []; try { await connection?.close(); } catch (cleanupError) { cleanupErrors.push(cleanupError); } try { removePlacedRuntimeDir(access, runtimeDir); } catch (cleanupError) { cleanupErrors.push(cleanupError); } if (cleanupErrors.length) throw new AggregateError([error, ...cleanupErrors], "Herdr owner creation failed and cleanup also failed.", { cause: error }); throw error; }
 	}
-	async provision(environment?: Record<string, string>): Promise<PlacementOwnedPane> { this.owned = await provisionHerdrOwnedPane(this.connection, this.machine, this.runId, this.runtimeDir, environment); return this.owned; }
+	async provision(environment?: Record<string, string>): Promise<PlacementOwnedPane> { this.owned = await withHerdrOwnedPane(this.connection, this.machine, this.runId, this.runtimeDir, environment, async owned => owned); return this.owned; }
 	async start(kind: PlacementAgentKind, name: string, args: string[], options: PlacementStartOptions = {}): Promise<{ terminalId: string; paneId: string; argv: string[] }> {
 		if (!this.owned) throw new Error("Herdr placement owner has not provisioned its pane.");
 		const { terminalId, paneId } = await startHerdrAgent(this.connection, this.owned, kind, name, args, options), argv = [kind, ...args]; this.agentName = name; this.terminalId = terminalId; this.startedArgv = argv; return { terminalId, paneId, argv };

@@ -46,6 +46,7 @@ interface AsyncRunStepSummary {
 	branch?: string;
 	provider?: "native" | "worktrunk";
 	naming?: WorktreeNaming;
+	herdrLaunchRunId?: string;
 	runId?: string;
 	outputName?: string;
 	structured?: boolean;
@@ -366,6 +367,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 			...(step.branch ? { branch: step.branch } : {}),
 			...(step.provider ? { provider: step.provider } : {}),
 			...(step.naming ? { naming: step.naming } : {}),
+			...(step.herdrLaunchRunId ? { herdrLaunchRunId: step.herdrLaunchRunId } : {}),
 			...(step.runId ? { runId: step.runId } : {}),
 			...(step.outputName ? { outputName: step.outputName } : {}),
 			...(step.structured ? { structured: step.structured } : {}),

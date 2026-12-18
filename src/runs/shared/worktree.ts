@@ -1009,6 +1009,11 @@ function assertTaskLocation(root: string, repoRoot: string, worktreePath: string
 	}
 }
 
+/** Check the entire batch with the allocator's portable key rules before taking its first grant. */
+export function isTaskWorktreeKey(key: unknown): key is string {
+	return typeof key === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(key) && encodeIndexSegment(key) === key;
+}
+
 /** Explicit pre-launch allocation, independent of placement and ordinary worktree: true setup. */
 export async function acquireTaskWorktree(request: TaskWorktreeRequest) {
 	const input = { ...request };
@@ -1017,7 +1022,7 @@ export async function acquireTaskWorktree(request: TaskWorktreeRequest) {
 		throw new Error("Task worktree ownership requires a parent session and run id");
 	}
 	if (!path.isAbsolute(cwd)) throw new Error("Task worktree source cwd must be absolute");
-	if (![spec, task].every((key) => typeof key === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(key) && encodeIndexSegment(key) === key)) {
+	if (![spec, task].every(isTaskWorktreeKey)) {
 		throw new Error("Invalid worktree spec or task key");
 	}
 	const { claimTaskWorktree, taskHandoffPath } = await import("./parallel-handoff.ts");

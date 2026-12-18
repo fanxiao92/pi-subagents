@@ -88,6 +88,7 @@ These go in `subagent`'s `options`. A key turned off by [`disabledFeatures`](con
 | `sessionDir` | string | derived | Session log directory. |
 | `share` | boolean | `false` | Upload the session to a GitHub Gist; see [Session sharing](#session-sharing). |
 | `skill` | string/array/false | agent default | Skills for the child; `false` turns them off. |
+| `taskWorktrees` | `{ spec, baseCommit, keys }` | - | Only with `tasks` and `machine: "local"` on [Windows Herdr](agents.md#running-a-pi-child-on-this-machine-rex-herdr-or-herdr-core). Reserve one exclusive checkout per task at a pinned full Git SHA, with keys in input order. Use a shared source `cwd`, not per-task directories, `reuseFrom` or `worktree: true`. |
 | `toolBudget` | object | none | Tool-call budget `{ soft?, hard, block? }`. At `soft` the child is told to finish; after `hard` the tools in `block` (default `read`, `grep`, `find`, `ls`; `"*"` for all) are refused. See [Budget guidance for writers](#budget-guidance-for-writers). |
 | `toolTimeoutMs` | number | five minutes for known-fast tools | Hard deadline for one tool call. Call value, then agent, then config, then `PI_SUBAGENT_TOOL_TIMEOUT_MS`. `contact_supervisor`, `intercom` and the subagent tools are exempt. |
 | `usageBudget` | object | none | Reported-usage budget `{ tokens?: { soft?, hard }, costUsd?: { soft?, hard } }`. Hard limits stop later child launches; running children are not stopped. |

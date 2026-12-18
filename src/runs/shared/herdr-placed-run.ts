@@ -315,6 +315,12 @@ async function startPlacedPiSession<C extends PlacementSockets>(launch: ChildSes
 		if (owner.access.windowsLocal) bridge.authenticate(runtimeDir);
 		const ready = await waitForReadyBridgeFrame(bridge, 15_000, "Remote Pi bridge handshake timed out.");
 		if (ready.packageVersion !== packageJson.version || ready.nativeSessionId !== manifest.nativeSessionId || ready.cwd !== machine.cwd) throw new Error("Remote Pi bridge handshake identity mismatch.");
+		if (machine.provider === "herdr" && !("target" in machine) && machine.taskCheckout) {
+			const initial = ready.initialGit as HerdrRemoteGitStatus | undefined;
+			if (initial?.head !== machine.taskCheckout.baseCommit || initial.branch !== machine.taskCheckout.branch || initial.dirty !== false) {
+				throw new Error("Windows Pi task checkout identity changed.");
+			}
+		}
 		const configured = await Promise.race([bridge.configure(policy.resources), bridge.failure]);
 		if (configured.nativeSessionId !== manifest.nativeSessionId || configured.agent !== policy.resources.agent) throw new Error("Remote Pi resource resolution identity mismatch.");
 		if (!Array.isArray(configured.tools) || (policy.resources.toolCeiling && configured.tools.some((tool) => !policy.resources.toolCeiling!.includes(String(tool))))) throw new Error("Remote Pi active-tool ceiling acknowledgement mismatch.");

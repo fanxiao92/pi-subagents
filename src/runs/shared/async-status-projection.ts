@@ -258,6 +258,12 @@ function stepIdentity(step: AsyncJobStep | NestedStepSummary, index: number, ctx
 	};
 }
 
+function reservedTabRunId(step: AsyncJobStep | NestedStepSummary): string | undefined {
+	const id = "herdrLaunchRunId" in step ? step.herdrLaunchRunId : undefined;
+	return typeof id === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(id)
+		&& (!("runId" in step) || step.runId === undefined || step.runId === id) ? id : undefined;
+}
+
 function projectStep(step: AsyncJobStep | NestedStepSummary, index: number, depth: number, ctx: ProjectionContext): AsyncStatusSnapshotNode {
 	const state = normalizeState(step.status);
 	const startedAt = publicTime(step.startedAt);
@@ -281,6 +287,13 @@ function projectStep(step: AsyncJobStep | NestedStepSummary, index: number, dept
 		...(progressText ? { progressText } : {}),
 		...(progressUpdatedAt !== undefined ? { progressUpdatedAt } : {}),
 	};
+	// A workflow can publish a running step while it is still acquiring the checkout.
+	// Only project the reserved UUID until the live child's own placement takes over.
+	const reserved = reservedTabRunId(step);
+	if (reserved && !terminalState(state)) {
+		node.runId = reserved;
+		node.herdrTab = { state: "launching" };
+	}
 	if (agent) node.agent = agent;
 	setStepModel(node, ctx, step);
 	if (depth < ctx.caps.maxDepth && step.children?.length) {
@@ -406,15 +419,16 @@ function assignMaterializedChildren(steps: readonly AsyncJobStep[], children: re
 	const assigned = new Map<AsyncJobStep, AsyncJobState>();
 	const claimed = new Set<AsyncJobState>();
 	for (const step of steps) {
-		if (!step.runId) continue;
-		const child = children.find((candidate) => !claimed.has(candidate) && candidate.asyncId === step.runId);
+		const runId = step.runId ?? reservedTabRunId(step);
+		if (!runId) continue;
+		const child = children.find((candidate) => !claimed.has(candidate) && candidate.asyncId === runId);
 		if (child) {
 			assigned.set(step, child);
 			claimed.add(child);
 		}
 	}
 	for (const step of steps) {
-		if (assigned.has(step) || !step.workflowKey) continue;
+		if (assigned.has(step) || !step.workflowKey || reservedTabRunId(step)) continue;
 		const child = children.find((candidate) => !claimed.has(candidate) && candidate.workflowKey === step.workflowKey);
 		if (child) {
 			assigned.set(step, child);

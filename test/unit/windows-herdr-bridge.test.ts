@@ -5,7 +5,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test, type TestContext } from "node:test";
-import type { HerdrPlacedRunOwner } from "../../src/runs/shared/herdr-pane-host.ts";
+import { herdrPaneHost, type HerdrPlacedRunOwner } from "../../src/runs/shared/herdr-pane-host.ts";
 import { HERDR_PI_PROTOCOL, type HerdrPiFrame } from "../../src/runs/shared/herdr-pi-protocol.ts";
 import { createWindowsRuntime, verifyWindowsBridge, windowsBridgePath, windowsBridgeSecret } from "../../src/runs/shared/windows-herdr.ts";
 import { BridgeChannel, HerdrPiSession } from "../../src/runs/shared/herdr-placed-run.ts";
@@ -39,6 +39,43 @@ function fixture(t: TestContext, deliver: (send: (type: string, fields?: object)
 	t.after(() => session.dispose());
 	return { session, prompts, receipt: () => JSON.parse(fs.readFileSync(path.join(runtimeDir, "receipt.json"), "utf8")) };
 }
+
+test("Windows: a second task cannot create its Tab between the first shell and agent.start", { skip: process.platform !== "win32" }, async t => {
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tabs-"));
+	process.env.PI_CODING_AGENT_DIR = root;
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+	const windowsParent = { marker: "server", workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1", terminalId: "term_1", sessionId: "parent", sessionFile: null };
+	const pane = (i: number) => ({ workspace_id: "w1", tab_id: `w1:t${i}`, pane_id: `w1:p${i}`, terminal_id: `term_${i}` });
+	const parent = { ...pane(1), agent: "pi", agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: "parent" } };
+	const order: string[] = [];
+	const launch = (i: number, onPane: () => Promise<void>) => {
+		const client = { async call(method: string, params: Record<string, unknown>) {
+			if (method === "session.snapshot") return { type: "session_snapshot", snapshot: {
+				version: "0.9.5", protocol: 22, workspaces: [parent], tabs: [parent], panes: [parent], agents: [parent],
+			} };
+			order.push(`${i}:${method}`);
+			if (method === "tab.create") return { type: "tab_created", tab: pane(i), root_pane: pane(i) };
+			assert.equal(method, "agent.start");
+			assert.equal(params.pane_id, pane(i).pane_id);
+			return { type: "agent_started", agent: pane(i) };
+		} };
+		return herdrPaneHost.launch({ client } as Parameters<typeof herdrPaneHost.launch>[0], {
+			provider: "herdr", id: "local", socket: "test", cwd: path.join(root, `task-${i}`), windowsParent,
+			taskCheckout: { branch: `writer-${i}`, baseCommit: "a".repeat(40) },
+		}, `run-${i}`, root, { name: `pi-${i}`, kind: "pi", args: [] }, onPane);
+	};
+	let second: ReturnType<typeof launch> | undefined;
+	await launch(2, async () => {
+		second = launch(3, async () => {});
+		await new Promise<void>(resolve => setImmediate(resolve)); // first pane subscription in flight
+	});
+	await second;
+	assert.deepEqual(order, ["2:tab.create", "2:agent.start", "3:tab.create", "3:agent.start"]);
+});
 
 test("Windows: the native session exposes lettered Tab and Pane handles only for its own workspace", t => {
 	const { session } = fixture(t, () => {});

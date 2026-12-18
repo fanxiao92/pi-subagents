@@ -31,6 +31,30 @@ describe("async chain root attachment", () => {
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
+	it("keeps reverse-order native replies by run and rejects a sibling's publication without consuming it", async () => {
+		const api = root("api-run"), ui = root("ui-run");
+		const reply = (runId: string, session: string, head: string) => ({
+			agent: "worker", success: true, output: "done",
+			nativeMachine: {
+				provider: "herdr", machineId: "local", finalGit: { branch: session, head },
+				receipt: { runId, parentSessionId: "parent", nativeSessionId: session, requestId: "1", state: "settled", acceptanceObserved: true },
+			},
+		});
+		const first = reply(api.runId, "api", "a".repeat(40));
+		const second = reply(ui.runId, "ui", "b".repeat(40));
+		writeJson(ui.resultPath, { results: [second] });
+		writeJson(api.resultPath, { results: [second] });
+		assert.deepEqual((await waitForImportedAsyncRoot(ui)).nativeMachine, second.nativeMachine);
+		const foreign = await waitForImportedAsyncRoot(api);
+		assert.equal(foreign.success, false);
+		assert.match(foreign.error ?? "", /identity.*do not redispatch/iu);
+		assert.equal(foreign.importedPublication, undefined);
+		assert.equal(foreign.nativeMachine, undefined);
+		assert.ok(fs.existsSync(api.resultPath));
+		writeJson(api.resultPath, { results: [first] });
+		assert.deepEqual((await waitForImportedAsyncRoot(api)).nativeMachine, first.nativeMachine);
+	});
+
 	it("imports an already completed async child result", async () => {
 		const importedRoot = root();
 		const sessionFile = path.join(tempDir, "child.jsonl");
