@@ -19,6 +19,7 @@ import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, type
 import { safeTerminalText } from "../../shared/display-text.ts";
 import { COMPLETION_ACTION, type ParentWake } from "../../shared/parent-wake.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
+import { isHerdrManualRequestId } from "../shared/herdr-pi-protocol.ts";
 import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import { capSummaryOutputs } from "../shared/single-output.ts";
 import { formatParallelHandoffLines, parseKeptBranchLines, readKeptBranches, type KeptBranch } from "../shared/kept-branch-text.ts";
@@ -979,8 +980,8 @@ export default function registerSubagentNotify(
 			traceNotification("intercom_delivered", result);
 			return Promise.resolve(true);
 		}
-		// Only the runner publishes a Windows Tab's final result. Retries within that run
-		// are not separate delegations, even if observers report a different state.
+		// Runner retries share one Tab delivery id. Only a later, verified manual
+		// handback has its own indexed delivery id, independent of the original run.
 		const receipt = result.results?.length === 1 ? result.results[0]?.nativeMachine?.receipt : undefined;
 		const followUp = !!receipt || isTabRun(result);
 		const key = buildCompletionKey(followUp ? { sessionId: result.sessionId, id: result.id ?? result.runId } : result, "notify");
@@ -1125,7 +1126,9 @@ export default function registerSubagentNotify(
 		void deliver(result);
 	});
 	const unsubscribeForeground = pi.events.on(SUBAGENT_FOREGROUND_COMPLETE_EVENT, (data) => {
-		void deliver(data as CompletionNotification);
+		const result = data as CompletionNotification;
+		// Even after a foreground delegation, a retained Pi delivers only via the watcher.
+		if (!isHerdrManualRequestId(result.id)) void deliver(result);
 	});
 
 	return {

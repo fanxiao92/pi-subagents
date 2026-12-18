@@ -33,6 +33,11 @@ export function publicHerdrTab(record: HerdrTab | undefined): HerdrTab | undefin
 	return { state: "attached", workspaceId, tabId, paneId, terminalId };
 }
 
+/** Only a retained Windows Pi allocates these request ids, never an automatic attempt. */
+export function isHerdrManualRequestId(value: unknown): boolean {
+	return typeof value === "string" && /^manual_[a-f0-9]{24}$/u.test(value);
+}
+
 export function validateHerdrPiRunId(value: unknown): string {
 	if (typeof value !== "string" || !SAFE_ID.test(value)) throw new Error("Herdr Pi bridge run identity is invalid.");
 	return value;

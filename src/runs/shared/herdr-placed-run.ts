@@ -10,7 +10,7 @@ import { writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "./child-session.ts";
 import type { ChildRuntimeConfig } from "./child-runtime-config.ts";
 import { herdrPaneHost, HerdrPlacedRunOwner, retainedWindowsTab } from "./herdr-pane-host.ts";
-import { encodeHerdrPiFrame, HERDR_PI_MAX_ACCEPTANCE_PROMPT_BYTES, HERDR_PI_MODE_ENV, HERDR_PI_PROTOCOL, HERDR_PI_RUN_ENV, HERDR_PI_RUNTIME_DIR_ENV, HerdrPiFrameDecoder, publicHerdrTab, validateHerdrPiRunId, type HerdrPiFrame } from "./herdr-pi-protocol.ts";
+import { encodeHerdrPiFrame, HERDR_PI_MAX_ACCEPTANCE_PROMPT_BYTES, HERDR_PI_MODE_ENV, HERDR_PI_PROTOCOL, HERDR_PI_RUN_ENV, HERDR_PI_RUNTIME_DIR_ENV, HerdrPiFrameDecoder, isHerdrManualRequestId, publicHerdrTab, validateHerdrPiRunId, type HerdrPiFrame } from "./herdr-pi-protocol.ts";
 import { discoverPlacedBridgeManifest, type PlacedBridgeManifest, type PlacedRunOwner } from "./placed-run-owner.ts";
 import type { PlacementBridgeIdentity, PlacementPaneHost, PlacementReconnectCheck, PlacementRunState, PlacementSockets } from "./placement-host.ts";
 import { RexPlacedRunOwner } from "./rex-pane-host.ts";
@@ -169,7 +169,7 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 		}
 		if (this.windowsLocal && frame.type === "manual" && operation?.accepted && !operation.settled && typeof frame.latest === "string") {
 			if (frame.latest !== (this.#manualRequest ?? frame.requestId)) {
-				if (!/^manual_[a-f0-9]{24}$/u.test(frame.latest)) return;
+				if (!isHerdrManualRequestId(frame.latest)) return;
 				operation.finalAssistant = undefined;
 				this.#record(frame.latest, "submitted");
 			}

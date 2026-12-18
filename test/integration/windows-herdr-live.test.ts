@@ -119,6 +119,21 @@ export default function(pi) {
   }
   const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
   ${fixture?.observer ?? ""}
+  if (${scenario === "async-handback"}) {
+    pi.events.on('subagent:async-complete', ({id}) => {
+      if (id.startsWith('manual_')) record({status: 'handback-queued', id});
+    });
+    pi.on('message_end', ({message}) => {
+      if (message.role === 'assistant' && message.content.some(c => c.text === 'Original processed.')) record({status: 'original-finished'});
+    });
+    pi.on('message_start', ({message}, ctx) => {
+      if (message.customType !== 'subagent-notify') return;
+      for (const run of message.details.runs) {
+        const receipt = run.nativeMachine?.receipt;
+        if (receipt?.requestId.startsWith('manual_')) record({status: 'handback-started', id: run.runId, parent: ctx.sessionManager.getSessionId(), receipt});
+      }
+    });
+  }
   pi.events.on('task:subagent:lifecycle', ({id, status, herdrTab}) => record({id, status, herdrTab}));
   pi.events.on('subagent:async-started', ({id, pid, herdrTab}) => {
     writer('runner', pid);
@@ -170,6 +185,11 @@ export default function(pi) {
 			delta = { tool_calls: [{ index: 0, id: `call_${tool}`, type: "function", function: { name: tool, arguments: JSON.stringify(args) } }] };
 		}
 		if (scenario === "in-flight" && !isParent && last.role === "tool") await firstAnswer.promise;
+		// Keep the parent processing the original result while the retained Pi hands back a new turn.
+		if (scenario === "async-handback" && isParent && parentResult?.includes(`verified ${proof}`)) {
+			await firstAnswer.promise;
+			delta = { content: "Original processed." };
+		}
 		res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
 		for (const [fragment, reason] of [[{ role: "assistant", ...delta }, null], [{}, "content" in delta ? "stop" : "tool_calls"]]) {
 			res.write(`data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", model: "local", choices: [{ index: 0, delta: fragment, finish_reason: reason }] })}\n\n`);
@@ -273,6 +293,8 @@ export default function(pi) {
 		const events = fs.readFileSync(observed, "utf8").trim().split("\n").map(line => JSON.parse(line));
 		assert.deepEqual(events.map(e => e.status), ["started", "completed", "result"]);
 		assert.equal(sawObsoleteInput, false);
+		assert.equal(events[2].machine.receipt.runId, held.runId);
+		assert.equal(events[2].machine.receipt.acceptanceObserved, true);
 		assert.equal(events[2].machine.receipt.requestId, held.requestId);
 		assert.equal(events[2].machine.receipt.state, "settled");
 		assert.equal((await control(running.pane_id, "handback")).requestId, held.requestId);
@@ -353,8 +375,23 @@ export default function(pi) {
 			assert.equal(held.state, "manual");
 			assert.equal(held.runId, events[0].id);
 			assert.equal((await control(pi.pane_id, "handback")).ok, true);
+			const queued = await until(() => readEvents().find(e => e.status === "handback-queued"), "native handback queued while parent busy");
+			assert.equal(queued.id, held.requestId);
+			assert.equal((await control(pi.pane_id, "handback")).requestId, held.requestId);
+			assert.equal(deliveries.length, 0);
+			firstAnswer.resolve();
 			const received = await until(() => deliveries[0], "native async handback");
 			assert.ok(received.includes(`interactive ${followUp}`) && received.includes(held.runId) && received.includes(held.requestId));
+			const order = readEvents().filter(e => e.status.startsWith("handback-") || e.status === "original-finished");
+			t.diagnostic(`busy handback: ${order.map(e => e.status).join(" ")}`);
+			assert.deepEqual(order.map(e => e.status), ["handback-queued", "original-finished", "handback-started"]);
+			assert.equal(order[2].id, held.requestId);
+			assert.equal(order[2].receipt.parentSessionId, order[2].parent);
+			assert.equal(order[2].receipt.runId, held.runId);
+			assert.equal(order[2].receipt.requestId, held.requestId);
+			assert.equal(order[2].receipt.state, "settled");
+			assert.equal(order[2].receipt.acceptanceObserved, true);
+			assert.equal(deliveries.length, 1);
 			assert.equal(dispatches, 1);
 		}
 		return;
