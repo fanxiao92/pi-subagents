@@ -117,6 +117,31 @@ describe("async status projection", () => {
 		assert.doesNotMatch(JSON.stringify(snapshot), /secret-task|private-path/u);
 	});
 
+	it("retains the native Tab in Herdr workspace wJ without exposing restored private fields", () => {
+		const attached = { state: "attached" as const, workspaceId: "wJ", tabId: "wJ:t5", paneId: "wJ:p5", terminalId: "term_662e8c241fd4a2" };
+		const restored = { ...attached, task: "secret-task", path: "private-path" };
+		const snapshot = projectAsyncStatusSnapshot([job({ asyncId: "placed", status: "running", herdrTab: restored })]);
+		assert.deepEqual(snapshot.runs[0]?.herdrTab, attached);
+		assert.doesNotMatch(JSON.stringify(snapshot), /secret-task|private-path/u);
+	});
+
+	it("accepts only matching, bounded Herdr 0.9.5 public numbers in all three handles", () => {
+		const project = (workspace: string, tab: string, pane: string) => {
+			const herdrTab = { state: "attached" as const, workspaceId: `w${workspace}`, tabId: `w${workspace}:t${tab}`, paneId: `w${workspace}:p${pane}`, terminalId: "term_662e8c241fd4a2" };
+			return projectAsyncStatusSnapshot([job({ asyncId: "placed", status: "complete", herdrTab })]).runs[0]?.herdrTab;
+		};
+		// 10, 31, 32 and 33 are A, Z, 0 and 11. All three counters are independent.
+		assert.equal(project("11", "A", "Z")?.state, "attached");
+		assert.equal(project("0", "0", "11")?.state, "attached");
+		const max = "F" + "Z".repeat(12); // 2^64 - 1 in bijective base 32
+		assert.equal(project(max, max, max)?.state, "attached");
+		for (const invalid of ["", "I", "L", "O", "U", "j", "Ａ", "A\n", "A:p2", "../private", "F" + "Z".repeat(11) + "0", "1".repeat(14)]) {
+			assert.equal(project(invalid, "A", "J"), undefined);
+			assert.equal(project("J", invalid, "Z"), undefined);
+			assert.equal(project("J", "A", invalid), undefined);
+		}
+	});
+
 	it("projects already-loaded jobs in deterministic newest-first order", () => {
 		const snapshot = projectAsyncStatusSnapshot([
 			job({ asyncId: "older", status: "complete", agents: ["reviewer"], updatedAt: 10 }),

@@ -18,6 +18,20 @@ async function until<T>(read: () => T | Promise<T>, what: string): Promise<NonNu
 	throw new Error(`Did not observe ${what}`);
 }
 
+// A missing writer, a reused PID or an inaccessible process is not proof of exit.
+function writersExited(log: string, background: boolean): boolean {
+	const expected = new Set(background ? ["parent", "child", "runner"] : ["parent", "child"]);
+	for (const entry of log.trimEnd().split("\n")) {
+		const match = /^(parent|child|runner):([1-9]\d*)$/u.exec(entry);
+		if (!match || !expected.delete(match[1]!)) return false;
+		const pid = Number(match[2]);
+		if (!Number.isSafeInteger(pid) || pid > 0x7fffffff) return false;
+		try { process.kill(pid, 0); return false; }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+	}
+	return expected.size === 0;
+}
+
 const scenarios = ["foreground", "background", "wrong-channel", "interrupted", "lost-result"] as const;
 for (const scenario of scenarios) for (const shell of scenario === "foreground" ? ["PowerShell", "Git Bash"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled }, async (t) => {
 	const background = scenario === "background", fault = scenario === "wrong-channel" || scenario === "interrupted";
@@ -29,6 +43,12 @@ for (const scenario of scenarios) for (const shell of scenario === "foreground" 
 	const integration = execFileSync("gh", ["api", "repos/herdrdev/herdr/git/blobs/276c964daf6a61f593ab3a8d3f7c1e0ed626d1b1", "-H", "Accept: application/vnd.github.raw+json"]);
 	assert.equal(createHash("sha1").update(`blob ${integration.length}\0`).update(integration).digest("hex"), "276c964daf6a61f593ab3a8d3f7c1e0ed626d1b1");
 	const session = `psa-${randomUUID().slice(0, 12)}`, root = fs.mkdtempSync(path.resolve("node_modules", "psa-live-"));
+	const original = fs.lstatSync(root, { bigint: true }), writers = path.join(root, "writers.log");
+	const ownerFile = path.join(root, ".fixture-owner"), nonce = randomUUID();
+	fs.writeFileSync(ownerFile, nonce, { flag: "wx" });
+	const retain = (reason: string) => t.diagnostic(`retained ${path.basename(root)}: ${reason}`);
+	t.diagnostic(`isolated ${session} (${path.basename(root)})`);
+	t.after(() => { if (!("passed" in t) || t.passed !== true) retain("test failed or success not confirmed"); });
 	const bin = path.join(root, "bin"), parent = path.join(root, "parent 父"), child = path.join(root, "child 子"), agent = path.join(root, "pi agent");
 	const config = path.join(root, "herdr"), socket = path.join(config, "sessions", session, "herdr.sock");
 	for (const dir of [config, bin, parent, child, path.join(agent, "agents")]) fs.mkdirSync(dir, { recursive: true });
@@ -45,6 +65,7 @@ for (const scenario of scenarios) for (const shell of scenario === "foreground" 
 	const stub = path.join(bin, "interrupted.cjs"), attempts = path.join(root, "starts.txt");
 	if (fault) fs.writeFileSync(stub, `const fs = require('node:fs'), path = require('node:path');
 const dir = process.env.PI_SUBAGENTS_HERDR_RUNTIME_DIR;
+fs.appendFileSync(${JSON.stringify(writers)}, 'child:' + process.pid + '\\n');
 fs.appendFileSync(${JSON.stringify(attempts)}, 'start\\n');
 if (${scenario === "wrong-channel"}) fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
   protocol: 1, windowsBridge: 1, packageVersion: '0.90.0', piVersion: '1.2.0', runId: process.env.PI_SUBAGENTS_HERDR_RUN_ID,
@@ -65,6 +86,8 @@ process.exitCode = 7;`);
 	fs.writeFileSync(observer, `import { appendFileSync } from 'node:fs';
 export default function(pi) {
   if (process.argv[1] !== ${JSON.stringify(cli)}) throw new Error('Wrong test Pi executable');
+  const writer = (role, pid) => appendFileSync(${JSON.stringify(writers)}, role + ':' + pid + '\\n');
+  writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
   if (process.env.PI_SUBAGENTS_HERDR_BRIDGE) {
     pi.on('message_end', ({message}) => {
       if (message.role === 'assistant' && message.content.some(c => c.text === 'interactive ${followUp}')) appendFileSync(${JSON.stringify(reply)}, 'seen');
@@ -78,7 +101,8 @@ export default function(pi) {
   }
   const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
   pi.events.on('task:subagent:lifecycle', ({id, status, herdrTab}) => record({id, status, herdrTab}));
-  pi.events.on('subagent:async-started', ({id, herdrTab}) => {
+  pi.events.on('subagent:async-started', ({id, pid, herdrTab}) => {
+    writer('runner', pid);
     record({id, status: 'queued', herdrTab});
     let n = 0;
     const timer = setInterval(() => {
@@ -125,7 +149,7 @@ export default function(pi) {
 		res.end("data: [DONE]\n\n");
 	});
 	await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
-	t.after(() => { model.closeAllConnections(); model.close(); });
+	t.after(() => new Promise<void>(resolve => { model.close(() => resolve()); model.closeAllConnections(); }));
 	const addr = model.address(); assert.ok(addr && typeof addr === "object");
 	fs.writeFileSync(path.join(agent, "models.json"), JSON.stringify({ providers: { fixture: { baseUrl: `http://127.0.0.1:${addr.port}/v1`, api: "openai-completions", apiKey: "offline-fixture", models: [{ id: "local" }] } } }));
 	const server = spawn(herdr, ["--session", session, "server"], { env, cwd: parent, windowsHide: true, stdio: "ignore" });
@@ -135,16 +159,33 @@ export default function(pi) {
 	t.after(async () => {
 		if (fs.existsSync(socket) && fs.readFileSync(socket, "utf8") === marker && server.exitCode === null) {
 			execFileSync(herdr, ["--session", session, "server", "stop"], { cwd: parent, env, windowsHide: true });
-			await until(() => !fs.existsSync(socket), "isolated server shutdown");
+			await until(() => !fs.existsSync(socket) && (server.exitCode !== null || server.signalCode !== null), "isolated server shutdown");
 		}
+		if (!("passed" in t) || t.passed !== true) return;
+		if (server.exitCode !== 0 || fs.existsSync(socket)) return retain("server exit not confirmed");
+		// Never enumerate or recover other psa-live-* directories, including previous failures.
+		let reason = "fixture ownership changed or could not be verified";
+		try {
+			const current = fs.lstatSync(root, { bigint: true });
+			if (!current.isDirectory() || current.ino === 0n || current.dev !== original.dev || current.ino !== original.ino
+				|| fs.realpathSync.native(root) !== root || !fs.lstatSync(ownerFile).isFile() || fs.readFileSync(ownerFile, "utf8") !== nonce) return retain(reason);
+			reason = "Pi, stub or background writer exit not confirmed";
+			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background)) return retain(reason);
+			reason = "fixture cleanup could not finish";
+			fs.rmSync(root, { recursive: true });
+			t.diagnostic(`cleaned ${path.basename(root)} after server and writer exit`);
+		} catch { retain(reason); }
 	});
-	t.diagnostic(`isolated ${session} (${path.basename(root)})`);
 	const rpc = new SocketRpcClient(`\\\\.\\pipe\\${socket}`);
 	const snapshot = async () => (await rpc.call<{ snapshot: { version: string; protocol: number; focused_pane_id: string; tabs: { tab_id: string; label?: string; workspace_id: string }[]; agents: { terminal_id: string; pane_id: string; name?: string; agent_session?: object; agent: string; tab_id: string; workspace_id: string }[] } }>("session.snapshot")).snapshot;
 	const before = await snapshot();
 	assert.equal(before.version, "0.9.5"); assert.equal(before.protocol, 22);
-	const created = await rpc.call<{ root_pane: { pane_id: string } }>("workspace.create", { cwd: parent, focus: true, env: { PATH: env.PATH, PI_CODING_AGENT_DIR: agent } });
+	const launch = { cwd: parent, env: { PATH: env.PATH, PI_CODING_AGENT_DIR: agent } };
+	// Exercise Herdr's real 9 -> A transition before taking the baseline, without launching extra Pis.
+	if (background) for (let i = 0; i < 9; i++) await rpc.call("workspace.create", { ...launch, focus: false });
+	const created = await rpc.call<{ root_pane: { pane_id: string; workspace_id: string } }>("workspace.create", { ...launch, focus: true });
 	const pane = created.root_pane.pane_id;
+	const letteredChild = scenario === "foreground" && shell === "Git Bash";
 	const check = `if ((Get-Command pi -ErrorAction SilentlyContinue).Source -eq (Join-Path $env:PSA_BIN 'pi.cmd')) { 'isolated' } else { 'other' }`;
 	const command = `powershell.exe -NoProfile -NonInteractive -EncodedCommand ${Buffer.from(`$r = ${check}; [IO.File]::WriteAllText((Join-Path $env:PSA_BIN 'probe'), $r)`, "utf16le").toString("base64")}`;
 	execFileSync(herdr, ["--session", session, "pane", "run", pane, command], { cwd: parent, env, windowsHide: true });
@@ -157,7 +198,9 @@ export default function(pi) {
 	}, "available private shell");
 	const owner = await until(async () => (await snapshot()).agents.find(a => a.pane_id === pane && a.agent_session), "interactive parent Pi identity");
 	await rpc.call("agent.wait", { target: pane, until: ["idle"], timeout_ms: 45_000 }, 60_000);
+	if (letteredChild) for (let i = 0; i < 8; i++) await rpc.call("tab.create", { ...launch, workspace_id: owner.workspace_id, focus: false });
 	const initial = await snapshot();
+	assert.equal(initial.focused_pane_id, pane);
 	await rpc.call("agent.prompt", { target: pane, text: "Delegate one evidence check." });
 	const result = await until(() => parentResult, "parent Pi subagent tool result");
 	const readEvents = () => fs.readFileSync(observed, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -199,6 +242,12 @@ export default function(pi) {
 	assert.match(tabs[0]!.label ?? "", /^subagent-[a-f0-9]{8}$/u);
 	const pi = after.agents.find(a => a.agent === "pi" && a.tab_id === tabs[0]!.tab_id && a.agent_session);
 	assert.ok(pi);
+	if (background) assert.equal(owner.workspace_id, "wA");
+	if (letteredChild) {
+		assert.equal(pi.tab_id, `${owner.workspace_id}:tA`);
+		assert.equal(pi.pane_id, `${owner.workspace_id}:pA`);
+	}
+	t.diagnostic(`native ${pi.tab_id} ${pi.pane_id}, one additional Tab, focus unchanged`);
 	assert.match(pi.name ?? "", /^pi-[a-f0-9_-]+$/u);
 	assert.equal(after.agents.filter(a => a.name === pi.name).length, 1);
 	assert.equal(after.tabs.length, initial.tabs.length + 1);

@@ -40,6 +40,17 @@ function fixture(t: TestContext, deliver: (send: (type: string, fields?: object)
 	return { session, prompts, receipt: () => JSON.parse(fs.readFileSync(path.join(runtimeDir, "receipt.json"), "utf8")) };
 }
 
+test("Windows: the native session exposes lettered Tab and Pane handles only for its own workspace", t => {
+	const { session } = fixture(t, () => {});
+	const handles = { workspaceId: "wJ", tabId: "wJ:tA", paneId: "wJ:pB0", terminalId: "term_662e8c241fd4a2" };
+	session.identity = { ...session.identity, ...handles };
+	assert.deepEqual(session.herdrTab, { state: "attached", ...handles });
+	session.identity = { ...session.identity, tabId: "wK:tA" };
+	assert.equal(session.herdrTab, undefined);
+	session.identity = { ...session.identity, ...handles, paneId: "wJ0:pB0" };
+	assert.equal(session.herdrTab, undefined);
+});
+
 test("Windows: reject an impostor on the expected pipe without disclosing the private run key", { skip: process.platform !== "win32" }, async t => {
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-private-"));
