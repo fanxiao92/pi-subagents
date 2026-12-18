@@ -1856,7 +1856,10 @@ export interface HerdrLocalMachineReference {
 	id: "local";
 	socket: string;
 	/** Private launch proof captured in the parent, including for a detached runner. */
-	windowsParent?: { marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null };
+	windowsParent?: {
+		marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null;
+		delivery?: { pid: number; observedAt: number; completionOwnerId: string; resultsDir: string };
+	};
 	session?: string;
 	cwd: string;
 }

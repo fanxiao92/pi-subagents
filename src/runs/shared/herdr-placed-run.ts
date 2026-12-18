@@ -95,6 +95,7 @@ export class BridgeChannel {
 	adopt(listener: (frame: HerdrPiFrame) => void): HerdrPiFrame[] { this.#adopted = true; this.listeners.add(listener); return this.frames.splice(0); }
 	wait(type: string, requestId: string): Promise<HerdrPiFrame> { return new Promise((resolve, reject) => this.waiters.set(`${type}:${requestId}`, { resolve, reject })); }
 	configure(resources: ReturnType<typeof serializeHerdrPiLaunch>["resources"]) { const requestId = `cfg_${randomBytes(6).toString("hex")}`; const waiting = this.wait("configured", requestId); this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "configure", requestId, resources })); return waiting; }
+	handbackAccepted(requestId: string) { this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "handback-ack", requestId })); }
 	supervisorDelivered(requestId: string) { this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "supervisor-delivered", requestId })); }
 	prepare(requestId: string, operation: string, text?: string, supervisorId?: string, supervisorError?: string) { const waiting = this.wait("prepared", requestId); this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "prepare", requestId, operation, ...(text !== undefined ? { text } : {}), ...(supervisorId ? { supervisorId } : {}), ...(supervisorError !== undefined ? { error: supervisorError } : {}) })); return waiting; }
 	close() { this.socket.destroy(); }
@@ -142,6 +143,7 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	async replaceTransport(input: { connection: C; bridgeForward: { close(): Promise<void> }; bridge: BridgeChannel; unsubscribe: () => void; paneId: string; cursor: number; state: HerdrRunSnapshot["state"] }) { if (this.#disposed) { input.unsubscribe(); input.bridge.close(); await input.bridgeForward.close(); await input.connection.close(); return; } const old = { bridgeForward: this.bridgeForward, bridge: this.bridge }; this.bridgeForward = input.bridgeForward; this.bridge = input.bridge; this.identity = { ...this.identity, paneId: input.paneId }; this.#reconnectFailure = undefined; for (const frame of input.bridge.adopt((frame) => this.#frame(frame))) if (typeof frame.cursor === "number" && frame.cursor > this.#evidenceCursor) this.#frame(frame); for (const operation of this.#operations.values()) if (!operation.accepted && !operation.settled) { operation.settled = true; operation.reject(new Error("Remote operation was not accepted before transport loss; task state is unknown.")); } this.#evidenceCursor = Math.max(this.#evidenceCursor, input.cursor); const ownerReplacement = this.owner.replaceConnection({ connection: input.connection, unsubscribe: input.unsubscribe, paneId: input.paneId, state: input.state }); old.bridge.close(); await old.bridgeForward.close(); await ownerReplacement; if (this.#disposed) { await this.owner.cleanup(this.#aborted); return; } this.armReconnect(this.#reconnectFactory!); }
 	get windowsLocal() { return this.owner.access?.windowsLocal === true; }
 	#receipt?: HerdrRequestReceipt;
+	#manualRequest?: string;
 	#record(requestId: string, state: HerdrRequestReceipt["state"]) {
 		if (!this.windowsLocal) return;
 		const { parentSessionId, nativeSessionId, runtimeDir } = this.identity;
@@ -165,11 +167,22 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 			this.#record(frame.requestId!, "accepted");
 			operation.accepted = true;
 		}
+		if (this.windowsLocal && frame.type === "manual" && operation?.accepted && !operation.settled && typeof frame.latest === "string") {
+			if (frame.latest !== (this.#manualRequest ?? frame.requestId)) {
+				if (!/^manual_[a-f0-9]{24}$/u.test(frame.latest)) return;
+				operation.finalAssistant = undefined;
+				this.#record(frame.latest, "submitted");
+			}
+			this.#manualRequest = frame.latest;
+			return;
+		}
 		if (this.windowsLocal && (frame.type === "event" || frame.type === "settled") && (!operation?.accepted || operation.settled)) return;
 		if (frame.type === "supervisor-request" && this.supervisorDir && typeof frame.requestId === "string") this.#relaySupervisor(frame);
 		if (frame.type === "event" && frame.event && typeof frame.event === "object") {
 			const event = frame.event as ChildSessionEvent, message = event.message as AgentMessage | undefined;
 			if (event.type === "message_end" && message) {
+				if (this.windowsLocal && frame.latest !== this.#manualRequest) return;
+				if (this.#manualRequest && message.role === "user" && frame.consumed === true) this.#record(this.#manualRequest, "accepted");
 				this.#messages.push(message);
 				if (operation && message.role === "assistant") operation.finalAssistant = message;
 			}
@@ -177,14 +190,17 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 		}
 		if (frame.type === "settled" && typeof frame.requestId === "string") {
 			if (this.windowsLocal && operation) {
-				if (frame.idle !== true || frame.pending !== false) return;
+				if (frame.idle !== true || frame.pending !== false || frame.handback !== this.#manualRequest
+					|| this.#manualRequest && (this.#receipt?.requestId !== this.#manualRequest || this.#receipt.state !== "accepted")) return;
 				// A replayed or unrelated final message is not a result for this turn.
 				if (!operation.finalAssistant || !isDeepStrictEqual(frame.finalAssistant, operation.finalAssistant)) {
 					operation.settled = true;
 					operation.reject(new Error("Windows Pi settled without a matching result for the accepted request."));
 					return;
 				}
-				this.#record(frame.requestId, "settled");
+				this.#record(this.#manualRequest ?? frame.requestId, "settled");
+				if (this.#manualRequest) this.bridge.handbackAccepted(this.#manualRequest);
+				this.#manualRequest = undefined;
 			}
 			if (frame.finalAssistant && typeof frame.finalAssistant === "object") { const message = frame.finalAssistant as AgentMessage; if (!this.windowsLocal && !this.#messages.includes(message)) this.#messages.push(message); }
 			if (frame.finalGit && typeof frame.finalGit === "object") this.#finalGit = frame.finalGit as HerdrRemoteGitStatus;
@@ -198,6 +214,7 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	async #operation(operation: string, text?: string, supervisorId?: string, supervisorError?: string): Promise<void> {
 		const requestId = `${++this.#sequence}_${randomBytes(5).toString("hex")}`;
 		const prompt = operation === "prompt", windows = this.windowsLocal;
+		if (windows && this.#manualRequest) throw new Error("Windows Pi is under manual control. Do not redispatch.");
 		if (windows && (this.#disposed || this.#reconnectFailure)) throw new Error("Windows Pi connection unknown; do not redispatch.");
 		const completion = prompt ? new Promise<void>((resolve, reject) => this.#operations.set(requestId, { resolve, reject, accepted: false, settled: false })) : Promise.resolve();
 		// Reconciliation can reject the receipt before the control RPC returns.
@@ -206,8 +223,9 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 			try {
 				const prepared = await Promise.race([this.bridge.prepare(requestId, operation, text, supervisorId, supervisorError), this.bridge.failure]);
 				if (windows && (this.#disposed || prepared.nativeSessionId !== this.identity.nativeSessionId)) throw new Error("Unexpected Windows Pi session.");
+				if (windows && (prepared.blocked || this.#manualRequest)) throw new Error("Windows Pi is under manual control.");
 				if (prompt) this.#record(requestId, "submitted");
-				await this.host.prompt(this.connection, this.identity, `/pi-subagents-bridge ${requestId}`, operation === "abort" ? {} : { stopped: () => this.#aborted || this.#disposed });
+				await this.host.prompt(this.connection, this.identity, `/pi-subagents-bridge ${requestId}`, { stopped: () => !!this.#manualRequest || operation !== "abort" && (this.#aborted || this.#disposed) });
 			} catch (error) {
 				if (!prompt || !(this.bridge.failed || windows && error instanceof HerdrTransportError)) throw error;
 				// Recover receipts from the one existing bridge. Never submit another prompt.
@@ -218,8 +236,9 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 			const pending = this.#operations.get(requestId);
 			if (pending) pending.settled = true;
 			if (!windows) throw error;
-			if (prompt && (this.#receipt?.requestId !== requestId || this.#receipt.state !== "unknown")) this.#record(requestId, "unknown");
-			throw new Error(`Windows Pi request ${requestId}: ${pending?.accepted ? "accepted, result unknown" : "acceptance unknown"}. Check the existing run and Tab; do not redispatch.`);
+			const latest = this.#manualRequest ?? requestId;
+			if (prompt && (this.#receipt?.requestId !== latest || this.#receipt.state !== "unknown")) this.#record(latest, "unknown");
+			throw new Error(`Windows Pi request ${latest}: ${this.#receipt?.requestId === latest && this.#receipt.acceptanceObserved ? "accepted, result unknown" : "acceptance unknown"}. Check the existing run and Tab; do not redispatch.`);
 		} finally { if (prompt) this.#operations.delete(requestId); }
 	}
 	subscribe(listener: (event: ChildSessionEvent) => void) { this.#listeners.add(listener); return () => this.#listeners.delete(listener); }
@@ -233,7 +252,7 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 				if (operation.settled) continue;
 				operation.settled = true;
 				operation.reject(new Error("Windows Pi interrupted before settlement."));
-				this.#record(id, "unknown");
+				this.#record(this.#manualRequest ?? id, "unknown");
 			}
 		} finally {
 			this.bridge.close();
@@ -305,7 +324,7 @@ async function startPlacedPiSession<C extends PlacementSockets>(launch: ChildSes
 			if (windowsParent && machine.provider === "herdr" && !("target" in machine)) {
 				writePrivateAtomicJson(path.join(runtimeDir, "launch.json"), {
 					...pane, runId, sourceRunId: launch.runtime.runId, parentSessionId: windowsParent.sessionId,
-					socket: machine.socket, marker: windowsParent.marker,
+					socket: machine.socket, marker: windowsParent.marker, parent: windowsParent,
 				});
 			}
 			await owner.subscribe(() => {}, () => void reconnectSession?.reconnect());
