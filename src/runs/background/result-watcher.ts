@@ -26,7 +26,7 @@ import { recordWaitCompletion } from "./wait-completions.ts";
 import { syncMissionFromAsyncCompletion } from "../../missions/lifecycle.ts";
 import { acknowledgeMissionObserverSnapshot, missionObserverIndexPath, missionObserverResultCandidateFiles, promotePendingResultFile, readResultPayload, resultCandidateFilesForSession, resultPayloadPathForIndexedRun, resultPayloadPathForMissionObserverRun, resultPayloadPathForSessionRun, resultSnapshotReplaced, retireResultSnapshot, withResultRunLease, writeAsyncResultFile, writeResultIndexForData, type ResultSnapshot } from "./result-files.ts";
 import type { CompletionNotifier, CompletionNotification } from "./notify.ts";
-import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
+import { matchesTabReceipt, type ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
 import { reportSessionWarning } from "../../shared/session-warnings.ts";
 
 const WATCHER_RESTART_DELAY_MS = 3000;
@@ -461,7 +461,7 @@ export function createResultWatcher(
 				}
 			}
 			const epoch = deliveryEpoch;
-			if (!ownsCompletion(sessionId, completionOwnerId, epoch)) return;
+			if (!ownsCompletion(sessionId, completionOwnerId, epoch) || !matchesTabReceipt(data, state.supervisorOwnerSessionId)) return;
 			const completionPersisted = recordWaitCompletion(state, runId, data, Date.now(), completionTtlMs, {
 				resultsDir,
 				sessionId,
@@ -735,7 +735,8 @@ export function createResultWatcher(
 		const identity = resultFileIdentity(raw, file);
 		if (!identity.sessionId || !ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId))) return false;
 		try {
-			return !hasDeliveredNotification(parseResult(raw));
+			const data = parseResult(raw);
+			return !hasDeliveredNotification(data) && matchesTabReceipt(data, state.supervisorOwnerSessionId);
 		} catch {
 			// A partial write is retried by the watcher; until then it counts as undelivered.
 			return true;
