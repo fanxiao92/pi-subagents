@@ -991,6 +991,10 @@ describe("native supervisor channel", () => {
 		}
 		const inheritedAsk = writeRequest({ sessionId: `session-${randomUUID()}`, runId: inheritedRun, message: "Inherited question" });
 		const foreignAsk = writeRequest({ sessionId: `session-${randomUUID()}`, runId: foreignRun, message: "Foreign question" });
+		// Inheriting run history is not permission to drive an interactive child of the old session.
+		const placedAsk = writeRequest({ sessionId: `session-${randomUUID()}`, runId: inheritedRun, message: "Interactive decision" });
+		const placedFile = requestFile(inheritedRun, placedAsk);
+		fs.writeFileSync(placedFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(placedFile, "utf8")), turnId: "1_0123456789", nativeSessionId: "interactive" }));
 		const unreadableRun = `run-${randomUUID()}`;
 		fs.mkdirSync(path.join(ASYNC_DIR, unreadableRun), { recursive: true });
 		fs.writeFileSync(path.join(ASYNC_DIR, unreadableRun, "status.json"), "{");
@@ -1014,6 +1018,9 @@ describe("native supervisor channel", () => {
 			assert.match(pending.content[0]!.text, /Inherited question/);
 			assert.doesNotMatch(pending.content[0]!.text, /Foreign question/);
 			assert.doesNotMatch(pending.content[0]!.text, /Unreadable question/);
+			assert.doesNotMatch(pending.content[0]!.text, /Interactive decision/);
+			await assert.rejects(channel.runParentAction({ action: "reply", replyTo: placedAsk, message: "Go ahead" }));
+			assert.ok(fs.existsSync(placedFile));
 
 			await channel.runParentAction({ action: "reply", replyTo: inheritedAsk, message: "Go ahead" });
 			assert.equal((JSON.parse(fs.readFileSync(replyFile(inheritedRun, inheritedAsk), "utf-8")) as { message?: string }).message, "Go ahead");

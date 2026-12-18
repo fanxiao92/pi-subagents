@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { HerdrTab } from "../../shared/types.ts";
+import type { HerdrRequestReceipt, HerdrTab } from "../../shared/types.ts";
 
 export const HERDR_PI_PROTOCOL = 1;
 export const HERDR_PI_MAX_FRAME_BYTES = 1024 * 1024;
@@ -44,6 +44,13 @@ export function herdrPiRuntimeRoot(agentDir: string): string {
 
 export function herdrPiRunDir(agentDir: string, runId: string): string {
 	return path.join(herdrPiRuntimeRoot(agentDir), validateHerdrPiRunId(runId));
+}
+
+// A provider's generic abort cannot replace a refused decision, and a forced drain
+// cannot promote a clean message to success while the native receipt is still open.
+export function windowsReceiptError(receipt: HerdrRequestReceipt | undefined, promptError: string | undefined): string | undefined {
+	if (!receipt || receipt.state === "settled") return undefined;
+	return promptError ?? `Windows Pi request ${receipt.requestId}: result unknown. Check the existing Tab and private run record; do not redispatch.`;
 }
 
 export interface HerdrPiFrame {

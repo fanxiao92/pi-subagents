@@ -51,6 +51,8 @@ interface SupervisorRequest {
 	agent: string;
 	childIndex: number;
 	toolCallId?: string;
+	turnId?: string;
+	nativeSessionId?: string;
 	childTarget?: string;
 	interview?: unknown;
 }
@@ -81,6 +83,7 @@ interface SupervisorReply {
 	requestId: string;
 	createdAt: number;
 	message: string;
+	refused?: true;
 	/** Transport failure, never a supervisor decision or approval. */
 	error?: string;
 }
@@ -183,7 +186,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 /** The owning parent moves `expiresAt` forward while Pi still holds the request's notice back from its model. */
-function extendedDeadline(requestFile: string, deadline: number): number {
+export function extendedSupervisorDeadline(requestFile: string, deadline: number): number {
 	try {
 		const expiresAt = (JSON.parse(fs.readFileSync(requestFile, "utf-8")) as { expiresAt?: unknown }).expiresAt;
 		return typeof expiresAt === "number" && Number.isFinite(expiresAt) ? Math.max(deadline, expiresAt) : deadline;
@@ -206,7 +209,7 @@ async function waitForReply(channelDir: string, requestId: string, initialDeadli
 			}
 		}
 		await delay(250, signal);
-		deadline = extendedDeadline(request, deadline);
+		deadline = extendedSupervisorDeadline(request, deadline);
 	}
 	throw new Error("Timed out waiting for supervisor reply.");
 }
@@ -443,6 +446,8 @@ function cleanupStaleEmptySupervisorChannels(nowMs = Date.now(), platform: NodeJ
 function requestMatchesOwner(request: SupervisorRequest, state: Pick<SubagentState, "supervisorOwnerSessionId" | "currentSessionId">): boolean {
 	const currentSessionId = state.supervisorOwnerSessionId;
 	if (currentSessionId && request.orchestratorSessionId === currentSessionId) return true;
+	// A live Windows Tab belongs to its original parent, not a successor that inherited the run history.
+	if (request.turnId) return false;
 	// orchestratorSessionId is Pi's runtime session id, while inherited sessions are known by session file,
 	// so an inherited run's ask is matched through the run's recorded owner. This runs inside the poll's
 	// timers and watchers, where a throw exits Pi, so an unreadable status counts as not owned.
@@ -547,7 +552,7 @@ function refreshPendingRequests(pending: Map<string, PendingSupervisorRequest>, 
 }
 
 function pendingHeader(request: PendingSupervisorRequest): string {
-	return `- ${request.id}: ${request.agent} [${request.runId}#${request.childIndex}] ${request.reason}.`;
+	return `- ${request.id}: ${request.agent} [${request.runId}#${request.childIndex}] ${request.reason}.${request.turnId ? ` Turn: ${request.turnId}` : ""}`;
 }
 
 function formatPendingLine(request: PendingSupervisorRequest): string {
@@ -563,6 +568,7 @@ function requestVisibleText(request: PendingSupervisorRequest): string {
 		`Run: ${request.runId}`,
 		`Agent: ${request.agent}`,
 		`Child index: ${request.childIndex}`,
+		...(request.turnId ? [`Turn: ${request.turnId}`] : []),
 	];
 	lines.push("");
 	if (request.message) lines.push(request.message);
@@ -574,15 +580,30 @@ function requestVisibleText(request: PendingSupervisorRequest): string {
 		if (request.interview !== undefined) lines.push(JSON.stringify(request.interview, null, "\t"));
 	}
 	if (request.expectsReply) lines.push("", `Reply with: ${supervisorReplyHint(request.id)}`);
+	if (request.turnId && request.reason === "need_decision") lines.push('To refuse and stop this request, send the JSON message {"decision":"deny","reason":"..."}.');
 	lines.push("", `Live guidance: ${toolCall("subagent_steer", { id: request.runId, message: "...", index: request.childIndex })}${request.expectsReply ? " (Reply to the pending request first.)" : ""}`);
 	return lines.join("\n").trimEnd();
 }
 
+// A placed child can outlive the tool turn that asked. Echo the original owner and turn,
+// not the currently selected pane or the session that happens to be viewing the run.
+function bridgeReplyIdentity(request: SupervisorRequest) {
+	if (!request.turnId) return {};
+	return {
+		runId: request.runId, orchestratorSessionId: request.orchestratorSessionId,
+		nativeSessionId: request.nativeSessionId, turnId: request.turnId, expiresAt: request.expiresAt,
+	};
+}
+
 function writeReply(request: PendingSupervisorRequest, message: string): SupervisorReply {
 	if (!message.trim()) throw new Error("message is required for supervisor replies.");
+	const decision = request.turnId && request.reason === "need_decision" ? parseStructuredReply(message).value : undefined;
+	const refused = decision && typeof decision === "object" && "decision" in decision && decision.decision === "deny";
 	const reply: SupervisorReply = {
 		type: "subagent.supervisor.reply",
+		...(refused ? { refused: true } : {}),
 		requestId: request.id,
+		...bridgeReplyIdentity(request),
 		createdAt: Date.now(),
 		message: message.trim(),
 	};
@@ -663,6 +684,7 @@ function publicPendingRequests(pending: Map<string, PendingSupervisorRequest>) {
 	return [...pending.values()].map((request) => ({
 		id: request.id,
 		runId: request.runId,
+		...(request.turnId ? { turnId: request.turnId } : {}),
 		agent: request.agent,
 		childIndex: request.childIndex,
 		reason: request.reason,
@@ -681,6 +703,7 @@ function createParentActions(pi: ExtensionAPI, pending: Map<string, PendingSuper
 			return { content: [{ type: "text", text: lines.length ? lines.join("\n") : "No pending supervisor requests." }], details: { pending: publicPendingRequests(pending) } };
 		}
 		const request = resolvePendingRequest(pending, input, ended, runState);
+		if (request.turnId && input.replyTo !== request.id) throw new Error("Use the exact replyTo id from the Windows Pi decision notice.");
 		const reply = writeReply(request, input.message ?? "");
 		appendSupervisorReplyEntry(pi, request, reply);
 		pending.delete(request.id);
@@ -850,6 +873,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 				try {
 					writePrivateAtomicJson(replyPath(channelDir, request.id), {
 						type: "subagent.supervisor.reply", requestId: request.id, createdAt: now, message: "",
+						...bridgeReplyIdentity(request),
 						error: "Supervisor unavailable: the parent is blocked in an async:false workflow and cannot answer this request. Report the blocker and any partial results, then stop. Relaunch the workflow with async:true to allow supervisor replies.",
 					} satisfies SupervisorReply);
 				} catch (error) {
@@ -889,6 +913,7 @@ export function createNativeSupervisorChannel(pi: ExtensionAPI, state: SubagentS
 						childIndex: request.childIndex,
 						...(request.childTarget ? { childTarget: request.childTarget } : {}),
 						...(request.interview !== undefined ? { interview: request.interview } : {}),
+						...(request.turnId ? { turnId: request.turnId } : {}),
 						requestBody: request.message,
 						replyHint: supervisorReplyHint(request.id),
 					},

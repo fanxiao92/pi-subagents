@@ -26,6 +26,7 @@ import { isMutatingTool, resolveCurrentPath } from "../shared/long-running-guard
 import { effectiveToolTimeoutMs, formatToolTimeoutMessage, toolTimeoutCallKey } from "../shared/tool-timeout.ts";
 import { createReportedChildSessionInput, type InProcessChildLaunch } from "../shared/child-launch.ts";
 import { createPartialOutputTracker, formatPartialOutput, type PartialOutputCause } from "../shared/partial-output.ts";
+import { windowsReceiptError } from "../shared/herdr-pi-protocol.ts";
 import { childSessionHasQueuedMessages, projectChildSessionEventForJson, type ChildSession, type ChildSessionEvent, type ChildSessionFactory } from "../shared/child-session.ts";
 import { reconcileAttemptUsage } from "../shared/usage-reconciliation.ts";
 import { isOrdinaryToolForMidToolExit } from "../shared/process-signal.ts";
@@ -625,8 +626,8 @@ export function runChildSession(input: RunChildSessionInput): Promise<RunChildSe
 				: promptError !== undefined && !stopped && !interrupted ? "child error" : undefined;
 			const streamedPartial = partialCause ? partialOutput.text() : undefined;
 			const finalOutput = partialCause && streamedPartial ? formatPartialOutput(streamedPartial, partialCause) : completedOutput;
-			let finalError = error ?? assistantError;
 			const promptErrorMessage = promptError === undefined ? undefined : promptError instanceof Error ? promptError.message : String(promptError);
+			let finalError = error ?? windowsReceiptError(session?.machineEvidence?.receipt, promptErrorMessage) ?? assistantError;
 			if (!finalError && promptErrorMessage !== undefined) {
 				finalError = promptErrorMessage;
 			}
