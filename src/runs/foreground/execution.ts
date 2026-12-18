@@ -1383,7 +1383,7 @@ async function runSingleAttempt(
 			const toolDiagnosticError = diagnostic ? formatChildToolDiagnostic(diagnostic, { host: "parent" }) : undefined;
 			toolAvailabilityError = toolDiagnosticError;
 			result.runtimeAcknowledgedExtensions = capture.runtimeAcknowledgedExtensions();
-			if (session?.machineEvidence) result.nativeMachine = { provider: session.machineEvidence.provider, machineId: session.machineEvidence.machineId, ...(session.machineEvidence.initial ? { initialGit: session.machineEvidence.initial } : {}), ...(session.machineEvidence.final ? { finalGit: session.machineEvidence.final } : {}) };
+			if (session?.machineEvidence) result.nativeMachine = { provider: session.machineEvidence.provider, machineId: session.machineEvidence.machineId, ...(session.machineEvidence.receipt ? { receipt: session.machineEvidence.receipt } : {}), ...(session.machineEvidence.initial ? { initialGit: session.machineEvidence.initial } : {}), ...(session.machineEvidence.final ? { finalGit: session.machineEvidence.final } : {}) };
 			let closeError = result.error ?? toolDiagnosticError ?? assistantError;
 			const promptErrorMessage = promptError === undefined ? undefined : promptError instanceof Error ? promptError.message : String(promptError);
 			if (promptError !== undefined) childPromptFailed = true;
@@ -1512,6 +1512,7 @@ async function runSingleAttempt(
 					abortChild();
 				}
 				options.onChildSession?.({
+					...(created.herdrTab ? { herdrTab: created.herdrTab } : {}),
 					steer: (text) => created.steer(text),
 					followUp: (text) => created.followUp(text),
 					stop: (reason) => {
@@ -2017,6 +2018,8 @@ async function runSyncCompletionInner(
 		totalToolCount += attemptResult.progressSummary?.toolCount ?? 0;
 		totalDurationMs += attemptResult.progressSummary?.durationMs ?? 0;
 		if (attemptResult.exitCode === 0 && !attemptResult.error) break;
+		// The Windows Tab still owns its transcript, including after an uncertain submission.
+		if (options.machine && "windowsParent" in options.machine && options.machine.windowsParent) break;
 		const recovery = planAbortRecovery({
 			messages: attemptResult.messages ?? [],
 			error: attemptResult.error,

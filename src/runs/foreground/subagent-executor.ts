@@ -121,7 +121,7 @@ import { inspectSubagentStatus } from "../background/run-status.ts";
 import { getExternalJobProvider } from "../../api/external-job-provider.ts";
 import { externalJobFollowUpRequestDigest, externalJobFollowUpRequestId, externalJobFollowUpRunId, externalJobPromptDigest, externalJobStableJson } from "../shared/external-job-runner.ts";
 import { externalCliReceiptMetadata, normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
-import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement, windowsHerdrPreflightError } from "../shared/herdr-machine.ts";
+import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement, resolveWindowsHerdrPlacement } from "../shared/herdr-machine.ts";
 import { resolvePermissionRules } from "../shared/permissions.ts";
 import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
@@ -509,6 +509,7 @@ type PrepareForkSessionForTask = (agentName: string, idx?: number, modelOverride
 type ThinkingOverrideForTask = () => AgentConfig["thinking"] | undefined;
 
 interface ExecutionContextData {
+	windowsHerdr?: import("../../shared/types.ts").HerdrLocalMachineReference;
 	params: SubagentParamsLike;
 	effectiveCwd: string;
 	requestedCwd?: string;
@@ -1201,8 +1202,9 @@ function foregroundLifecycleStatus(status: ReturnType<typeof resolveSubagentResu
 }
 
 /** Never throws: a host listener or a stale extension runtime must not fail a child run. */
-function emitForegroundLifecycle(pi: ExtensionAPI, input: { runId: string; agent: string; description: string; status: SubagentLifecycleEvent["status"]; parentWorkflowRunId?: string; workflowKey?: string }): void {
+function emitForegroundLifecycle(pi: ExtensionAPI, input: { herdrTab?: SubagentLifecycleEvent["herdrTab"]; runId: string; agent: string; description: string; status: SubagentLifecycleEvent["status"]; parentWorkflowRunId?: string; workflowKey?: string }): void {
 	const payload: SubagentLifecycleEvent = { id: input.runId, status: input.status, agent: input.agent, description: input.description, mode: "foreground" };
+	if (input.herdrTab) payload.herdrTab = input.herdrTab;
 	if (input.status !== "started") payload.success = input.status === "completed";
 	if (input.parentWorkflowRunId) payload.parentWorkflowRunId = input.parentWorkflowRunId;
 	if (input.workflowKey) payload.workflowKey = input.workflowKey;
@@ -2914,9 +2916,9 @@ function canonicalizeExecutionParams(params: SubagentParamsLike, agents: AgentCo
 		if (params.extensionBindings !== undefined && (agent?.runner?.type === "external-cli" || agent?.runner?.type === "external-job")) return { error: `extensionBindings is not supported for runner.type='${agent.runner.type}'.` };
 		const machineError = agent ? formatHerdrMachineRunnerUnsupported({ machine: params.machine ?? agent.machine, agentName: agent.name, runnerType: agent.runner?.type, adapter: agent.runner?.type === "external-cli" ? agent.runner.adapter : undefined, worktree: params.worktree }) : undefined;
 		if (machineError) {
-			// Diagnose only the rejected Windows TUI request. Keep the runner and placement guards intact.
+			// Only a single native launch can carry a verified Windows parent into the runner.
 			if (agent && requestsWindowsHerdr(params.machine ?? agent.machine) && (agent.runner?.type ?? "pi") === "pi" && !params.worktree) {
-				return { error: machineError, windowsHerdr: agent };
+				return { params, windowsHerdr: agent };
 			}
 			return { error: machineError };
 		}
@@ -3929,6 +3931,7 @@ async function runAsyncPath(data: ExecutionContextData, deps: ExecutorDeps): Pro
 			requestedCwd: data.requestedCwd,
 			machine: params.machine,
 			machineCwd: params.machineCwd,
+			windowsHerdr: data.windowsHerdr,
 			requireLauncher: params.requireLauncher,
 			maxOutput: params.maxOutput,
 			artifactsDir: artifactConfig.enabled ? artifactsDir : undefined,
@@ -4440,7 +4443,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 	if (requestedMachine) {
 		try {
 			assertRequiredChildExtensionsAdmitted([requiredExtensions], { agent: agentConfig.name, runnerType: agentConfig.runner?.type, machine: requestedMachine });
-			foregroundMachine = resolveMachinePlacement({ machine: requestedMachine, cwd: ctx.cwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } }).machine;
+			foregroundMachine = resolveMachinePlacement({ machine: requestedMachine, windowsHerdr: data.windowsHerdr, cwd: ctx.cwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } }).machine;
 		}
 		catch (error) { return toExecutionErrorResult(params, error instanceof Error ? error : new Error(String(error)), data.contextPolicy.contextSummary); }
 	}
@@ -4652,6 +4655,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 		? new Promise<Awaited<ReturnType<typeof runSync>>>((resolve) => { resolveDetachedWorkflowChild = resolve; })
 		: undefined;
 	const lifecycleBase = {
+		herdrTab: data.windowsHerdr ? { state: "launching" } as SubagentLifecycleEvent["herdrTab"] : undefined,
 		runId,
 		agent: params.agent!,
 		description: agentRunDescription(params.agent!, agents.find((candidate) => candidate.name === params.agent), launchLabel(params.label)),
@@ -4685,6 +4689,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 			requiredExtensions,
 			childRuntime: deps.childRuntime,
 			onChildSession: (controls) => {
+				if (controls.herdrTab) lifecycleBase.herdrTab = controls.herdrTab;
 				childSessionControls = controls;
 				if (pendingRuntimeStop) controls.stop(pendingRuntimeStop);
 			},
@@ -4917,7 +4922,7 @@ async function runSinglePath(data: ExecutionContextData, deps: ExecutorDeps): Pr
 
 	if (r.exitCode !== 0)
 		return {
-			content: [{ type: "text", text: `${formatFailedSingleRunOutput(r, finalizedOutput.displayOutput)}${worktreeSuffix}` }],
+			content: [{ type: "text", text: `${data.windowsHerdr ? r.error ?? "Windows Pi run failed. Check its private run record." : formatFailedSingleRunOutput(r, finalizedOutput.displayOutput)}${worktreeSuffix}` }],
 			details,
 			isError: true,
 		};
@@ -8056,6 +8061,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const discoveredAgents = discovered.agents;
 		const unknownAgentDiagnosticContext = diagnosticContextFromDiscovery(discovered, effectiveCwd, scope);
 		const canonicalParams = canonicalizeExecutionParams(effectiveParams, discoveredAgents, discovered.agentDiagnostics, unknownAgentDiagnosticContext);
+		let windowsHerdr: ExecutionContextData["windowsHerdr"];
 		if (canonicalParams.windowsHerdr) {
 			const agent = canonicalParams.windowsHerdr;
 			if (!requestPiSessionId?.trim()) return buildRequestedModeError(effectiveParams, MISSING_HERDR_PARENT);
@@ -8073,7 +8079,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (agent.mcpDirectTools?.length) return refuse("Pane placement cannot transfer MCP direct tools. Use an unplaced native Pi child.");
 			if (agent.launcher || effectiveParams.requireLauncher) return refuse("A background runner launcher cannot wrap a pane. Use an unplaced background child.");
 			if (runToolBudget.toolBudget || configToolBudget.toolBudget || agent.toolBudget) return refuse("Pane placement cannot enforce tool budgets. Use an unplaced native Pi child.");
-			return refuse(await windowsHerdrPreflightError({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile }));
+			const placement = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile });
+			if (typeof placement === "string") return refuse(placement);
+			windowsHerdr = placement;
 		}
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
 		effectiveParams = canonicalParams.params!;
@@ -8455,6 +8463,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			scopedModelIds: scopedModelIdsFromContext(ctx),
 			parentSessionId: requestSessionId,
 			parentPiSessionId: requestPiSessionId,
+			windowsHerdr,
 			capabilityCeiling: intersectSubagentCapabilityCeilings(effectiveParams.capabilityCeiling, resolveCurrentSubagentCapabilityCeiling(requestPiSessionId)),
 			runFanoutBudget,
 			topLevelAsyncCapacityEligible,

@@ -7,6 +7,7 @@ import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS } from "./external-cli-contract.ts"
 import type { runExternalCli } from "./external-cli-runner.ts";
 import { herdrLocalEnv, parseHerdrEndpoint, SocketRpcClient } from "./herdr-connection.ts";
 import { parseHerdrSessionSnapshot } from "./herdr-pane-host.ts";
+import { uniqueSnapshotEntry, verifyWindowsControl, windowsHerdrMarker, windowsPiMatches } from "./windows-herdr.ts";
 import { REX_LOCAL_MACHINE, resolveLocalLaunchCwd, resolveRexLocalPlacement } from "./rex-machine.ts";
 export { shellQuoteRemote as shellQuote } from "./herdr-connection.ts";
 
@@ -43,6 +44,7 @@ interface MachineSettingsEntry {
 }
 
 export interface ResolveHerdrMachinePlacementInput {
+	windowsHerdr?: HerdrLocalMachineReference;
 	/** Profile id or label as typed by the operator. */
 	machine: string;
 	/** Local directory whose project settings hold `subagents.machines`. */
@@ -269,28 +271,8 @@ function herdrSavedPlacement(input: ResolveHerdrMachinePlacementInput, catalog: 
 	};
 }
 
-function uniqueSnapshotEntry(entries: unknown, key: string, id: unknown): Record<string, unknown> | undefined {
-	if (!Array.isArray(entries) || typeof id !== "string" || !id.trim()) return undefined;
-	const matches = entries.filter((entry): entry is Record<string, unknown> => entry?.[key] === id);
-	return matches.length === 1 ? matches[0] : undefined;
-}
-
-// The Herdr Pi integration reports the session file when persisted, otherwise the native id.
-// Both indexes must agree and neither may associate that session with a second terminal.
-function confirmsParentPi(entries: unknown, pane: Record<string, unknown>, kind: "path" | "id", value: string): boolean {
-	const parent = uniqueSnapshotEntry(entries, "pane_id", pane.pane_id);
-	if (!parent || parent.agent !== "pi" || parent.workspace_id !== pane.workspace_id || parent.tab_id !== pane.tab_id
-		|| uniqueSnapshotEntry(entries, "terminal_id", pane.terminal_id) !== parent) return false;
-	const matches = (entries as Record<string, unknown>[]).filter((entry) => {
-		const ref = entry?.agent_session as Record<string, unknown> | undefined;
-		return ref?.kind === kind && ref.value === value;
-	});
-	const session = parent.agent_session as Record<string, unknown> | undefined;
-	return matches.length === 1 && matches[0] === parent && session?.source === "herdr:pi" && session.agent === "pi";
-}
-
-/** Read-only Windows diagnostics, never a placement or a fallback to another terminal. */
-export async function windowsHerdrPreflightError(input: { cwd: string; stepCwd?: string; sessionId?: string; sessionFile: string | null }): Promise<string> {
+/** Read-only, parent-side admission. The runner must recheck the same server and Pi before allocating. */
+export async function resolveWindowsHerdrPlacement(input: { cwd: string; stepCwd?: string; sessionId: string; sessionFile: string | null }): Promise<string | HerdrLocalMachineReference> {
 	const { cwd, stepCwd, sessionId, sessionFile } = input;
 	const env = process.env;
 	const { HERDR_WORKSPACE_ID: workspaceId, HERDR_TAB_ID: tabId, HERDR_PANE_ID: paneId } = env;
@@ -300,8 +282,10 @@ export async function windowsHerdrPreflightError(input: { cwd: string; stepCwd?:
 	const invalidCwd = "Set cwd to an existing local directory on this machine.";
 	// Reject UNC/device names and drive-relative paths before any filesystem access.
 	if (!/^[A-Za-z]:[\\/]/u.test(cwd) || (stepCwd !== undefined && (!stepCwd.trim() || /^(?:[\\/]{2}|[A-Za-z]:(?![\\/]))/u.test(stepCwd.trim())))) return invalidCwd;
+	let launchCwd: string;
 	try {
-		if (!/^[A-Za-z]:[\\/]/u.test(resolveLocalLaunchCwd(cwd, stepCwd))) return invalidCwd;
+		launchCwd = resolveLocalLaunchCwd(cwd, stepCwd);
+		if (!/^[A-Za-z]:[\\/]/u.test(launchCwd)) return invalidCwd;
 	} catch { return invalidCwd; }
 	// Herdr 0.9.5's snapshot has no session name. Accept only its standard session socket layout.
 	const socket = env.HERDR_SOCKET_PATH, session = env.HERDR_SESSION;
@@ -325,16 +309,19 @@ export async function windowsHerdrPreflightError(input: { cwd: string; stepCwd?:
 			|| uniqueSnapshotEntry(snapshot.panes, "terminal_id", pane.terminal_id) !== pane) {
 			return invalidParent;
 		}
-		const kind = sessionFile && path.isAbsolute(sessionFile) ? "path" : "id";
-		const value = kind === "path" ? sessionFile : sessionId;
-		if (!value?.trim() || !confirmsParentPi(snapshot.panes, pane, kind, value) || !confirmsParentPi(snapshot.agents, pane, kind, value)) {
-			return "Cannot confirm a unique parent Pi session. Check the Herdr Pi integration and reopen the intended session.";
+		const identity = { workspaceId, tabId, paneId, terminalId: String(pane.terminal_id), sessionId, sessionFile };
+		if (!windowsPiMatches(snapshot, identity)) return "Cannot confirm a unique parent Pi session. Check the Herdr Pi integration and reopen the intended session.";
+		try {
+			const marker = windowsHerdrMarker(socket);
+			await verifyWindowsControl(socket, marker);
+			return { provider: "herdr", id: "local", socket, ...(named ? { session } : {}), cwd: launchCwd, windowsParent: { ...identity, marker } };
+		} catch (error) {
+			const reason = /check:\d+:[A-Za-z]+/u.exec(String(error))?.[0] ?? "server marker or security API";
+			return `Cannot verify the Herdr server owner (${reason}). Restart Pi in the intended local session.`;
 		}
 	} catch {
 		return "Cannot read the local Herdr server snapshot. Reconnect to the session and restart Pi there.";
 	}
-	// A control snapshot proves neither launch support nor ownership of a per-run bridge.
-	return "The Windows Herdr launcher and private Pi bridge are unavailable in this build. Use a build supporting both before retrying.";
 }
 
 /** Resolves `machine: "local"` inside a Herdr pane: records the server drawing this Pi (confirmed to know this pane) and the real launch directory. */
@@ -454,6 +441,13 @@ export function resolveMachinePlacement(input: ResolveHerdrMachinePlacementInput
 	if (requested === REX_LOCAL_MACHINE) {
 		if (settings?.rex) throw new Error("Machine 'local' is reserved for this machine; give the Rex SSH host in subagents.machines.local.rex another name.");
 		const env = input.env ?? process.env;
+		if (process.platform === "win32" && input.windowsHerdr?.windowsParent) {
+			const machine = input.windowsHerdr, parent = input.windowsHerdr.windowsParent;
+			if (env.HERDR_ENV !== "1" || machine.socket !== env.HERDR_SOCKET_PATH || parent.paneId !== env.HERDR_PANE_ID
+				|| parent.workspaceId !== env.HERDR_WORKSPACE_ID || parent.tabId !== env.HERDR_TAB_ID
+				|| (machine.session ?? "default") !== (env.HERDR_SESSION || "default") || machine.cwd !== resolveLocalLaunchCwd(input.cwd, input.stepCwd)) throw new Error("Windows Herdr launch identity changed.");
+			return { machine };
+		}
 		// Herdr panes and Herdr Core terminals can inherit REX_SESSION; the runtime that directly owns this Pi wins over Rex.
 		if (env.HERDR_ENV === "1" && env.HERDR_PANE_ID?.trim()) return { machine: resolveHerdrLocalPlacement({ cwd: input.cwd, stepCwd: input.stepCwd, env, herdrBin: input.herdrBin }) };
 		if (env.HC_TERMINAL_ID?.trim()) return { machine: resolveHerdrCoreLocalPlacement({ cwd: input.cwd, stepCwd: input.stepCwd, env, hcBin: input.hcBin }) };
@@ -474,6 +468,7 @@ export const PLACED_FORK_UNSUPPORTED = "A placed Pi child does not support forke
 
 export function formatHerdrMachineRunnerUnsupported(input: {
 	machine?: string;
+	windowsHerdr?: HerdrLocalMachineReference;
 	agentName: string;
 	runnerType?: string;
 	adapter?: string;
@@ -487,7 +482,7 @@ export function formatHerdrMachineRunnerUnsupported(input: {
 	if (rex) {
 		if (input.runnerType !== undefined && input.runnerType !== "pi") return `Agent '${input.agentName}' requested machine '${name}', but ${local ? "machine 'local' runs" : "Rex supports"} native Pi children only. Remove the machine or use a native Pi agent.`;
 		if (input.worktree === true) return `Agent '${input.agentName}' requested machine '${name}', but managed worktrees cannot be combined with machine placement.`;
-		if (process.platform === "win32") return `Machine '${name}' runs the child in ${local ? "a Herdr, Herdr Core or Rex terminal" : "a Rex pane"}, which is not supported on Windows.`;
+		if (process.platform === "win32" && !(local && input.windowsHerdr?.windowsParent)) return `Machine '${name}' runs the child in ${local ? "a Herdr, Herdr Core or Rex terminal" : "a Rex pane"}, which is not supported on Windows.`;
 		return undefined;
 	}
 	if (input.runnerType !== undefined && input.runnerType !== "pi" && input.runnerType !== "external-cli") {

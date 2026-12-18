@@ -6,6 +6,7 @@ import type { AsyncJobState, AsyncJobStep, HostStepFreshness, HostStepMonitorKin
 import { HOST_STEP_MAX_COUNT, HOST_STEP_MAX_DETAIL_CHARS, HOST_STEP_MAX_LABEL_CHARS, HOST_STEP_MAX_PROVIDER_CHARS, HOST_STEP_MAX_REASON_CHARS, HOST_STEP_MAX_REF_CHARS, HOST_STEP_MAX_ROLE_CHARS, HOST_STEP_MAX_TARGET_CHARS, hostStepReportName, parseHostStepNode, validHostStepNodes } from "./host-step-status.ts";
 import { workflowPreflightLaneForRuntimeKey } from "../../workflows/workflow-preflight.ts";
 import { workflowGraphStageNodes } from "./workflow-graph.ts";
+import { publicHerdrTab } from "./herdr-pi-protocol.ts";
 
 export const ASYNC_STATUS_SNAPSHOT_KIND = "pi-subagents.async-status-snapshot";
 export const ASYNC_STATUS_SNAPSHOT_VERSION = 1;
@@ -57,6 +58,7 @@ export interface AsyncStatusSnapshotHostStep {
 }
 
 export interface AsyncStatusSnapshotNode {
+	herdrTab?: AsyncJobState["herdrTab"];
 	id: string;
 	kind: AsyncStatusSnapshotKind | "host-step";
 	label: string;
@@ -456,6 +458,8 @@ function projectRun(job: AsyncJobState, ctx: ProjectionContext, depth: number, c
 		...(terminalState(state) && updatedAt !== undefined ? { endedAt: updatedAt } : {}),
 		...(activity ? { activity } : {}),
 	};
+	const tab = publicHerdrTab(job.herdrTab);
+	if (tab) node.herdrTab = tab;
 	const steps = omitSteps ? [] : job.steps ?? [];
 	const materialized = childrenByParent.get(job.asyncId) ?? [];
 	const nestedSummaries = (job.nestedChildren ?? []).filter((child) => !materialized.some((live) => live.asyncId === child.id));

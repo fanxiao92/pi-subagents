@@ -114,6 +114,40 @@ describe("Windows Herdr native dispatch", { skip: process.platform !== "win32" }
 		}, false);
 	});
 
+	it("keeps the parent's Windows Pi search path and agent directory without copying ambient variables", async () => {
+		insideHerdr();
+		const { herdrPaneHost } = await import("../../src/runs/shared/herdr-pane-host.ts");
+		const { getAgentDir } = await import("../../src/shared/utils.ts");
+		let launch: Record<string, string> | undefined;
+		const connection = { client: { async call(method: string, params: { env: Record<string, string> }) {
+			if (method === "session.snapshot") return { type: "session_snapshot", snapshot: parentSnapshot() };
+			assert.equal(method, "tab.create");
+			launch = params.env;
+			throw new Error("stop before starting Pi");
+		} } } as unknown as Parameters<typeof herdrPaneHost.launch>[0];
+		await assert.rejects(herdrPaneHost.launch(connection, {
+			provider: "herdr", id: "local", cwd: tempDir, socket: process.env.HERDR_SOCKET_PATH!,
+			windowsParent: { workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1", terminalId: "term_parent", sessionId: "session-123", sessionFile: null, marker: "1:2" },
+		}, "run_fixture", tempDir, { name: "pi-test", kind: "pi", args: [], environment: { PI_SUBAGENTS_HERDR_BRIDGE: "1" } }, async () => {}), /stop before starting Pi/u);
+		assert.ok(launch?.PATH && launch.PATH === process.env.PATH);
+		assert.ok(launch.PI_CODING_AGENT_DIR === getAgentDir());
+		assert.deepEqual(Object.keys(launch).sort(), ["PATH", "PI_CODING_AGENT_DIR", "PI_SUBAGENTS_HERDR_BRIDGE"]);
+	});
+
+	it("never submits a command when the named Pi was rebound to another terminal", async () => {
+		const { herdrPaneHost } = await import("../../src/runs/shared/herdr-pane-host.ts");
+		const identity = { agentName: "pi-test", nativeSessionId: "session-123", workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1", terminalId: "term_parent" } as Parameters<typeof herdrPaneHost.prompt>[1];
+		const snapshot = parentSnapshot();
+		const agents = [{ ...snapshot.agents[0], name: "different" }, { name: "pi-test", terminal_id: "other", pane_id: "w1:p2" }];
+		const calls: string[] = [];
+		const connection = { client: { async call(method: string) {
+			calls.push(method);
+			return { type: "session_snapshot", snapshot: { ...snapshot, agents } };
+		} } } as unknown as Parameters<typeof herdrPaneHost.prompt>[0];
+		await assert.rejects(herdrPaneHost.prompt(connection, identity, "/pi-subagents-bridge request"), /identity changed/u);
+		assert.deepEqual(calls, ["session.snapshot"]);
+	});
+
 	it("asks for the missing Herdr TUI host instead of starting a background substitute", async () => {
 		await refuse(/start Pi inside a Herdr TUI pane/iu, { async: true });
 	});
@@ -235,12 +269,12 @@ describe("Windows Herdr native dispatch", { skip: process.platform !== "win32" }
 			() => refuse(/parent Pi session.*integration/iu, {}, {}, {}, ctx));
 	});
 
-	it("keeps the Windows launch gate closed even with matching native identities and a valid child checkout", async () => {
+	it("refuses a lookalike control pipe without a Herdr server ownership marker even when Pi identities match", async () => {
 		insideHerdr();
 		const cwd = path.join(tempDir, "private-path 子目录");
 		fs.mkdirSync(cwd);
 		const snapshot = parentSnapshot();
-		const unavailable = /Windows.*launcher.*Pi bridge.*unavailable.*build/iu;
+		const unavailable = /cannot verify.*Herdr server.*owner/iu;
 		await withServer({ result: { type: "session_snapshot", snapshot } }, () => refuse(unavailable, { cwd }));
 
 		// Persisted Pi in the default Herdr session, with placement selected by the agent.

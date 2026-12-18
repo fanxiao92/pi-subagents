@@ -102,6 +102,21 @@ const orphanedChild = job({
 });
 
 describe("async status projection", () => {
+	it("exposes only native Tab ownership to prevent duplicate observation panes", () => {
+		const attached = { state: "attached" as const, workspaceId: "w1", tabId: "w1:t2", paneId: "w1:p2", terminalId: "term_662e8c241fd4a2" };
+		const restored = { ...attached, task: "secret-task", path: "private-path" };
+		const snapshot = projectAsyncStatusSnapshot([
+			job({ asyncId: "plain", status: "running" }),
+			job({ asyncId: "queued", status: "running", herdrTab: { state: "launching" } }),
+			job({ asyncId: "placed", status: "complete", herdrTab: restored }),
+			job({ asyncId: "corrupt", status: "running", herdrTab: { ...attached, terminalId: "secret-task" } }),
+			job({ asyncId: "mixed", status: "running", herdrTab: { ...attached, paneId: "w2:p2" } }),
+		]);
+		const nativeTabs = snapshot.runs.filter(run => run.herdrTab);
+		assert.deepEqual(Object.fromEntries(nativeTabs.map(run => [run.id, run.herdrTab])), { queued: { state: "launching" }, placed: attached });
+		assert.doesNotMatch(JSON.stringify(snapshot), /secret-task|private-path/u);
+	});
+
 	it("projects already-loaded jobs in deterministic newest-first order", () => {
 		const snapshot = projectAsyncStatusSnapshot([
 			job({ asyncId: "older", status: "complete", agents: ["reviewer"], updatedAt: 10 }),

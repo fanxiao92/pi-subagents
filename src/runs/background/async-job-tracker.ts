@@ -179,6 +179,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			: run.steps.map((step, index) => ({ ...step, index }));
 		return {
 			asyncId: run.id,
+			...(run.herdrTab ? { herdrTab: run.herdrTab } : {}),
 			asyncDir: run.asyncDir,
 			toolCallId: run.toolCallId,
 			status: run.state,
@@ -561,6 +562,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				job.toolCount = status.toolCount ?? job.toolCount;
 				job.steering = status.steering ?? job.steering;
 				job.mode = status.mode;
+				if (status.herdrTab) job.herdrTab = status.herdrTab;
 				job.parentWorkflowRunId = status.parentWorkflowRunId ?? job.parentWorkflowRunId;
 				job.workflowKey = status.workflowKey ?? job.workflowKey;
 				job.lane = status.lane ?? job.lane;
@@ -822,6 +824,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		terminalPublications.delete(info.id);
 		state.asyncJobs.set(info.id, {
 			asyncId: info.id,
+			...(info.herdrTab ? { herdrTab: info.herdrTab } : {}),
 			asyncDir,
 			...(typeof info.cwd === "string" ? { cwd: path.resolve(info.cwd) } : {}),
 			...(sessionRoot ? { sessionRoot } : {}),

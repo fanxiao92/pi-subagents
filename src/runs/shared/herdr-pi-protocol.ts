@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import type { HerdrTab } from "../../shared/types.ts";
 
 export const HERDR_PI_PROTOCOL = 1;
 export const HERDR_PI_MAX_FRAME_BYTES = 1024 * 1024;
@@ -7,6 +8,18 @@ export const HERDR_PI_MODE_ENV = "PI_SUBAGENTS_HERDR_BRIDGE";
 export const HERDR_PI_RUN_ENV = "PI_SUBAGENTS_HERDR_RUN_ID";
 export const HERDR_PI_RUNTIME_DIR_ENV = "PI_SUBAGENTS_HERDR_RUNTIME_DIR";
 const SAFE_ID = /^[A-Za-z0-9_-]{8,96}$/u;
+
+/** Rebuild public ownership signals from Herdr handles; never spread a journal or restored status. */
+export function publicHerdrTab(record: HerdrTab | undefined): HerdrTab | undefined {
+	if (record?.state === "launching") return { state: "launching" };
+	if (record?.state !== "attached") return undefined;
+	const { workspaceId, tabId, paneId, terminalId } = record;
+	if (typeof workspaceId !== "string" || !/^w\d{1,20}$/u.test(workspaceId)
+		|| typeof tabId !== "string" || !tabId.startsWith(`${workspaceId}:`) || !/^w\d+:t\d{1,20}$/u.test(tabId)
+		|| typeof paneId !== "string" || !paneId.startsWith(`${workspaceId}:`) || !/^w\d+:p\d{1,20}$/u.test(paneId)
+		|| typeof terminalId !== "string" || !/^term_[a-f0-9]{1,32}$/u.test(terminalId)) return undefined;
+	return { state: "attached", workspaceId, tabId, paneId, terminalId };
+}
 
 export function validateHerdrPiRunId(value: unknown): string {
 	if (typeof value !== "string" || !SAFE_ID.test(value)) throw new Error("Herdr Pi bridge run identity is invalid.");

@@ -5,6 +5,9 @@ import type { PlacementMachineReference } from "../../shared/types.ts";
 import type { HerdrRunIdentity, HerdrRunSnapshot } from "./herdr-placed-run.ts";
 import type { PlacementCommandOptions, PlacementLaunchRequest, PlacementMachineAccess, PlacementOwnedPane, PlacementPaneHost, PlacementSockets, PlacementStartOptions } from "./placement-host.ts";
 import { getAgentDir } from "../../shared/utils.ts";
+import { createWindowsRuntime, readWindowsRecord, verifyWindowsBridge, windowsBridgePath } from "./windows-herdr.ts";
+import { HERDR_PI_PROTOCOL } from "./herdr-pi-protocol.ts";
+import packageJson from "../../../package.json" with { type: "json" };
 
 /** Where placed runs record their panes. */
 export function placedRunJournalDir(): string { return path.join(getAgentDir(), "pi-subagents", "herdr-run-journal"); }
@@ -18,6 +21,19 @@ const PLACED_MANIFEST_DEADLINE_MS = 30_000;
 export async function discoverPlacedBridgeManifest(access: PlacementMachineAccess, runId: string, runtimeDir: string, missing = "The placed Pi's pi-subagents bridge manifest is not in its runtime directory; the Pi may have exited.", deadlineMs = PLACED_MANIFEST_DEADLINE_MS): Promise<PlacedBridgeManifest> {
 	const deadline = Date.now() + deadlineMs;
 	for (;;) {
+		if (access.windowsLocal) {
+			if (fs.existsSync(path.join(runtimeDir, "manifest.json"))) {
+				const p = readWindowsRecord(runtimeDir, "manifest.json");
+				if (p.runId !== runId || p.socketPath !== windowsBridgePath(runtimeDir, runId) || typeof p.nativeSessionId !== "string" || !p.nativeSessionId.trim()
+					|| p.protocol !== HERDR_PI_PROTOCOL || p.packageVersion !== packageJson.version || p.windowsBridge !== 1 || typeof p.piVersion !== "string" || !p.piVersion || p.piVersion !== (await import("@earendil-works/pi-coding-agent")).VERSION
+					|| typeof p.pid !== "number") throw new Error("Windows Pi bridge identity or version mismatch.");
+				await verifyWindowsBridge(runId, p.socketPath, p.pid);
+				return { socketPath: p.socketPath, nativeSessionId: p.nativeSessionId, protocol: p.protocol, packageVersion: p.packageVersion };
+			}
+			if (Date.now() >= deadline) throw new Error("Windows Pi bridge not confirmed. Check the retained Tab and extension version; do not redispatch.");
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			continue;
+		}
 		const result = await access.runAsync(access.shellCommand(PLACED_MANIFEST_READ_SCRIPT, [runtimeDir]), { timeout: 5_000, maxBuffer: 64 * 1024 });
 		if (result.error) throw new Error(`Remote bridge manifest discovery failed: ${result.error.message}`, { cause: result.error });
 		if (result.status === 0 && result.stdout.trim()) {
@@ -34,10 +50,11 @@ export async function discoverPlacedBridgeManifest(access: PlacementMachineAcces
 /** A short hash names a runtime directory under /tmp, so /tmp/pi-subagents-herdr-<hash>-XXXXXXXX/bridge.sock (57 bytes) fits the 103-byte macOS socket path limit for any run id. */
 export function hashedRuntimeDirName(runId: string): string { return createHash("sha256").update(runId).digest("hex").slice(0, 12); }
 
-export async function createPlacedRuntimeDir(access: PlacementMachineAccess, runId: string): Promise<string> { const result = await access.runAsync(access.shellCommand("umask 077; mktemp -d \"${TMPDIR:-/tmp}/pi-subagents-herdr-$1-XXXXXXXX\"", [runId]), { timeout: 10_000, maxBuffer: 4096 }); if (result.error) throw new Error(`Could not provision a run-private remote bridge runtime directory: ${result.error.message}`, { cause: result.error }); const value = result.stdout.trim(); if (result.status !== 0 || !path.posix.isAbsolute(value) || value.includes("\n")) throw new Error("Could not provision a run-private remote bridge runtime directory."); return value; }
+export async function createPlacedRuntimeDir(access: PlacementMachineAccess, runId: string): Promise<string> { if (access.windowsLocal) return createWindowsRuntime(runId); const result = await access.runAsync(access.shellCommand("umask 077; mktemp -d \"${TMPDIR:-/tmp}/pi-subagents-herdr-$1-XXXXXXXX\"", [runId]), { timeout: 10_000, maxBuffer: 4096 }); if (result.error) throw new Error(`Could not provision a run-private remote bridge runtime directory: ${result.error.message}`, { cause: result.error }); const value = result.stdout.trim(); if (result.status !== 0 || !path.posix.isAbsolute(value) || value.includes("\n")) throw new Error("Could not provision a run-private remote bridge runtime directory."); return value; }
 // Already-gone counts as removed: the placed child deletes its own runtime directory on session
 // shutdown (herdr-pi-bridge), so the parent's cleanup races it and must tolerate losing.
-export function removePlacedRuntimeDir(access: PlacementMachineAccess, runtimeDir: string): void { const result = access.run(access.shellCommand("p=$1; case \"${p##*/}\" in pi-subagents-herdr-*) if test -d \"$p\" && test ! -L \"$p\"; then rm -rf -- \"$p\"; fi; test ! -e \"$p\" && test ! -L \"$p\";; *) exit 64;; esac", [runtimeDir]), { timeout: 10_000, maxBuffer: 4096 }); if (result.status !== 0 || result.stdout) throw new Error(`Could not remove the exact owned remote runtime directory: ${String(result.stderr).slice(0, 512)}`); }
+export function removePlacedRuntimeDir(access: PlacementMachineAccess, runtimeDir: string): void { if (access.windowsLocal) return; // The interactive Pi still owns the live Windows pipe; retain uncertain starts.
+	const result = access.run(access.shellCommand("p=$1; case \"${p##*/}\" in pi-subagents-herdr-*) if test -d \"$p\" && test ! -L \"$p\"; then rm -rf -- \"$p\"; fi; test ! -e \"$p\" && test ! -L \"$p\";; *) exit 64;; esac", [runtimeDir]), { timeout: 10_000, maxBuffer: 4096 }); if (result.status !== 0 || result.stdout) throw new Error(`Could not remove the exact owned remote runtime directory: ${String(result.stderr).slice(0, 512)}`); }
 
 /** The single private owner for allocation shared by every pane-native backend projection. */
 export class PlacedRunOwner<C extends PlacementSockets, M extends PlacementMachineReference = PlacementMachineReference> {
@@ -58,5 +75,5 @@ export class PlacedRunOwner<C extends PlacementSockets, M extends PlacementMachi
 	runRemote(command: string, options: PlacementCommandOptions = {}) { return this.access.run(command, options); }
 	async replaceConnection(input: { connection: C; unsubscribe: () => void; paneId: string; state: HerdrRunSnapshot["state"] }): Promise<void> { const oldConnection = this.connection, oldUnsubscribe = this.#unsubscribe; this.connection = input.connection; this.#unsubscribe = input.unsubscribe; if (this.identity) this.identity = { ...this.identity, paneId: input.paneId }; this.#snapshot = { connection: "connected", state: input.state, identity: this.identity, revision: this.#snapshot.revision + 1 }; oldUnsubscribe(); await oldConnection.close(); }
 	cleanup(closeStartedPane = true): Promise<void> { return this.#cleanupPromise ??= this.#performCleanup(closeStartedPane); }
-	async #performCleanup(closeStartedPane: boolean): Promise<void> { let failure: unknown; try { if (closeStartedPane && this.owned) await this.host.closeOwnedPane(this.connection, this.owned, { runId: this.runId, terminalId: this.terminalId, agentName: this.agentName }); } catch (error) { failure = error; } try { this.#unsubscribe(); await this.connection.close(); removePlacedRuntimeDir(this.access, this.runtimeDir); } catch (error) { failure ??= error; } this.#snapshot = { ...this.#snapshot, connection: "closed", revision: this.#snapshot.revision + 1 }; if (failure) throw failure; }
+	async #performCleanup(closeStartedPane: boolean): Promise<void> { let failure: unknown; try { if (closeStartedPane && !this.access.windowsLocal && this.owned) await this.host.closeOwnedPane(this.connection, this.owned, { runId: this.runId, terminalId: this.terminalId, agentName: this.agentName }); } catch (error) { failure = error; } try { this.#unsubscribe(); await this.connection.close(); removePlacedRuntimeDir(this.access, this.runtimeDir); } catch (error) { failure ??= error; } this.#snapshot = { ...this.#snapshot, connection: "closed", revision: this.#snapshot.revision + 1 }; if (failure) throw failure; }
 }

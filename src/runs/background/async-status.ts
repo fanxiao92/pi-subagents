@@ -97,6 +97,7 @@ interface AsyncRunStepSummary {
 }
 
 export interface AsyncRunSummary {
+	herdrTab?: AsyncStatus["herdrTab"];
 	id: string;
 	asyncDir: string;
 	toolCallId?: string;
@@ -423,6 +424,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 	attachRootChildrenToSteps(status.runId || path.basename(asyncDir), summarizedSteps, undefined);
 	return {
 		id: status.runId || path.basename(asyncDir),
+		...(status.herdrTab ? { herdrTab: status.herdrTab } : {}),
 		asyncDir,
 		...(status.toolCallId ? { toolCallId: status.toolCallId } : {}),
 		...(status.sessionId ? { sessionId: status.sessionId } : {}),

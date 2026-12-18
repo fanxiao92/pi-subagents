@@ -1328,7 +1328,7 @@ export interface SingleResult {
 	usage: Usage;
 	model?: string;
 	/** Authoritative before/after Git evidence captured by a pane-native remote machine. */
-	nativeMachine?: { provider: PlacementMachineReference["provider"]; machineId: string; initialGit?: HerdrRemoteGitStatus; finalGit?: HerdrRemoteGitStatus };
+	nativeMachine?: { provider: PlacementMachineReference["provider"]; machineId: string; receipt?: HerdrRequestReceipt; initialGit?: HerdrRemoteGitStatus; finalGit?: HerdrRemoteGitStatus };
 	/** Effective thinking level used by this foreground child, when known. */
 	thinking?: string;
 	requestedModel?: string;
@@ -1742,6 +1742,7 @@ export interface NestedChildScope {
 }
 
 export interface AsyncStartedEvent {
+	herdrTab?: HerdrTab;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
 	id?: string;
 	asyncDir?: string;
@@ -1797,6 +1798,15 @@ export type AgentRunnerConfig =
 
 export type ExternalCliCapabilityNarrowing = Partial<Record<"steer" | "resume" | "structuredOutput" | "toolEvents" | "supervisor" | "forkContext" | "extensionBindings", false>>;
 
+export interface HerdrRequestReceipt {
+	parentSessionId: string;
+	runId: string;
+	nativeSessionId: string;
+	requestId: string;
+	state: "submitted" | "accepted" | "settled" | "unknown";
+	acceptanceObserved: boolean;
+}
+
 export interface HerdrRemoteGitStatus {
 	head?: string;
 	branch?: string;
@@ -1837,6 +1847,8 @@ export interface HerdrLocalMachineReference {
 	provider: "herdr";
 	id: "local";
 	socket: string;
+	/** Private launch proof captured in the parent, including for a detached runner. */
+	windowsParent?: { marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null };
 	session?: string;
 	cwd: string;
 }
@@ -1975,6 +1987,7 @@ export interface ExternalProcessStatus {
 }
 
 export interface AsyncStatus {
+	herdrTab?: HerdrTab;
 	/** Exact reference returned by successful current workflow receipt publication. */
 	workflowReceiptPath?: string;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
@@ -2165,6 +2178,7 @@ export type AsyncJobStep = Omit<NonNullable<AsyncStatus["steps"]>[number], "time
 };
 
 export interface AsyncJobState {
+	herdrTab?: HerdrTab;
 	asyncId: string;
 	asyncDir: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2548,7 +2562,10 @@ export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
 export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
 /** Generic lifecycle for a foreground child, so hosts can track runs that never emit `subagent:async-*`. Payload has no prompt text. */
 export const TASK_SUBAGENT_LIFECYCLE_EVENT = "task:subagent:lifecycle";
+/** Display/deduplication only; never sufficient authority to prompt or close a pane. */
+export type HerdrTab = { state: "launching" } | { state: "attached"; workspaceId: string; tabId: string; paneId: string; terminalId: string };
 export interface SubagentLifecycleEvent {
+	herdrTab?: HerdrTab;
 	id: string;
 	status: "started" | "completed" | "failed" | "aborted";
 	agent: string;
@@ -2587,6 +2604,7 @@ export interface SubagentChildStatusEvent {
 
 /** Live controls for one in-process foreground child session. */
 export interface ForegroundChildSessionControls {
+	herdrTab?: HerdrTab;
 	steer: (text: string) => Promise<void>;
 	followUp: (text: string) => Promise<void>;
 	/** Abort the live child and report the run as stopped with `reason`. */
