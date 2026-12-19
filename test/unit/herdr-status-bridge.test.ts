@@ -14,6 +14,7 @@ import {
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
 	SUBAGENT_ASYNC_STARTED_EVENT,
 	SUBAGENT_CONTROL_EVENT,
+	SUBAGENT_FOREGROUND_COMPLETE_EVENT,
 } from "../../src/shared/types.ts";
 
 class FakeIntervals {
@@ -461,6 +462,33 @@ describe("Herdr status bridge", () => {
 		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { id: "ask" });
 		assert.deepEqual(blocks, [true, false, true, false]);
 		assert.equal(busy, 0);
+		bridge.dispose();
+	});
+
+	it("releases a detached decision when the child exits even if the parent wake is held", () => {
+		const events = new FakeEvents();
+		const blocks: boolean[] = [];
+		const busy: unknown[] = [];
+		let waiting = true;
+		events.on("herdr:blocked", data => blocks.push((data as { active: boolean }).active));
+		events.on("herdr:busy", data => busy.push(data));
+		const bridge = registerHerdrStatusBridge({
+			events, env: { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" },
+			getPendingDecisions: () => waiting ? [{ runId: "ask", foreground: true }] : [],
+			runHerdr: () => {}, refreshMs: 0,
+		});
+		bridge.sessionStarted({ hasUI: false, runs: [] });
+		bridge.agentSettled();
+		assert.deepEqual(blocks, []);
+		bridge.sessionStarted({ hasUI: true, runs: [] });
+		bridge.agentSettled();
+		bridge.agentSettled();
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, { runId: "peer" });
+		assert.deepEqual(blocks, [true]);
+		waiting = false;
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, { runId: "ask" });
+		assert.deepEqual(blocks, [true, false]);
+		assert.deepEqual(busy, [], "the foreground ask must not invent an async job");
 		bridge.dispose();
 	});
 

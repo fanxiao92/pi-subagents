@@ -14,7 +14,7 @@ import { encodeHerdrPiFrame, HERDR_PI_MAX_ACCEPTANCE_PROMPT_BYTES, HERDR_PI_MODE
 import { discoverPlacedBridgeManifest, type PlacedBridgeManifest, type PlacedRunOwner } from "./placed-run-owner.ts";
 import type { PlacementBridgeIdentity, PlacementPaneHost, PlacementReconnectCheck, PlacementRunState, PlacementSockets } from "./placement-host.ts";
 import { RexPlacedRunOwner } from "./rex-pane-host.ts";
-import { ensureSupervisorChannelDir } from "../../intercom/native-supervisor-channel.ts";
+import { ensureSupervisorChannelDir, extendedSupervisorDeadline } from "../../intercom/native-supervisor-channel.ts";
 import { editsLocalDisk } from "./rex-machine.ts";
 import { windowsBridgeProof, windowsBridgeSecret } from "./windows-herdr.ts";
 import { HerdrTransportError } from "./herdr-connection.ts";
@@ -95,8 +95,10 @@ export class BridgeChannel {
 	adopt(listener: (frame: HerdrPiFrame) => void): HerdrPiFrame[] { this.#adopted = true; this.listeners.add(listener); return this.frames.splice(0); }
 	wait(type: string, requestId: string): Promise<HerdrPiFrame> { return new Promise((resolve, reject) => this.waiters.set(`${type}:${requestId}`, { resolve, reject })); }
 	configure(resources: ReturnType<typeof serializeHerdrPiLaunch>["resources"]) { const requestId = `cfg_${randomBytes(6).toString("hex")}`; const waiting = this.wait("configured", requestId); this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "configure", requestId, resources })); return waiting; }
-	supervisorDelivered(requestId: string) { this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "supervisor-delivered", requestId })); }
-	prepare(requestId: string, operation: string, text?: string, supervisorId?: string, supervisorError?: string) { const waiting = this.wait("prepared", requestId); this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "prepare", requestId, operation, ...(text !== undefined ? { text } : {}), ...(supervisorId ? { supervisorId } : {}), ...(supervisorError !== undefined ? { error: supervisorError } : {}) })); return waiting; }
+	supervisorDelivered(requestId: string, answer?: { turnId: string; message: string; expiresAt: number; refused?: boolean; error?: string }) {
+		this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "supervisor-delivered", requestId, ...answer }));
+	}
+	prepare(requestId: string, operation: string, text?: string, supervisorId?: string, supervisorError?: string, turnId?: string) { const waiting = this.wait("prepared", requestId); this.socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId: this.runId, type: "prepare", requestId, operation, ...(turnId ? { turnId } : {}), ...(text !== undefined ? { text } : {}), ...(supervisorId ? { supervisorId } : {}), ...(supervisorError !== undefined ? { error: supervisorError } : {}) })); return waiting; }
 	close() { this.socket.destroy(); }
 }
 
@@ -114,16 +116,68 @@ function waitForReadyBridgeFrame(bridge: BridgeChannel, timeoutMs: number, timeo
 	});
 }
 
+function windowsSettlement(frame: HerdrPiFrame, last: AgentMessage | undefined, aborted: boolean): Pick<HerdrRequestReceipt, "state" | "reason"> {
+	if (last?.role !== "assistant" || !isDeepStrictEqual(frame.finalAssistant, last)) return { state: "unknown", reason: "missing or mismatched final message" };
+	if (last.stopReason === "aborted") return { state: "aborted", reason: "assistant aborted" };
+	if (last.stopReason === "length") return { state: "failed", reason: "truncated response" };
+	if (last.stopReason === "error" || last.errorMessage) return { state: "failed", reason: "provider error" };
+	if (aborted) return { state: "unknown", reason: "stop requested but not confirmed" };
+	if (frame.aborted !== false || last.stopReason !== "stop" || !Array.isArray(last.content) || last.content.some(part => part.type === "toolCall")) {
+		return { state: "unknown", reason: "no confirmed terminal stop" };
+	}
+	return last.content.some(part => part.type === "text" && part.text.trim()) ? { state: "settled" } : { state: "failed", reason: "empty response" };
+}
+
 export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> implements ChildSession {
 	readonly #listeners = new Set<(event: ChildSessionEvent) => void>(); #messages: AgentMessage[] = []; #sequence = 0; #disposed = false; #aborted = false; #initialGit?: HerdrRemoteGitStatus; #finalGit?: HerdrRemoteGitStatus;
-	readonly #operations = new Map<string, { resolve(): void; reject(error: Error): void; accepted: boolean; settled: boolean; finalAssistant?: AgentMessage }>();
+	readonly #operations = new Map<string, {
+		resolve(): void; reject(error: Error): void;
+		accepted: boolean; settled: boolean; aborted?: boolean;
+		unconfirmed?: string; finalAssistant?: AgentMessage;
+		decision?: { id: string; state: "refused" | "failed" };
+	}>();
 	bridgeForward: { close(): Promise<void> }; bridge: BridgeChannel; readonly requestedTools: string[] | undefined; readonly model: string | undefined; #evidenceCursor = 0; #reconnecting?: Promise<void>; #reconnectFactory?: () => Promise<void>; #reconnectFailure?: Error;
 	#replyTimer?: NodeJS.Timeout; readonly #repliesInFlight = new Set<string>(); readonly supervisorDir: string | undefined; readonly runtime: ChildRuntimeConfig; readonly owner: PlacedRunOwner<C>;
 	constructor(owner: PlacedRunOwner<C>, bridgeForward: { close(): Promise<void> }, bridge: BridgeChannel, requestedTools: string[] | undefined, model: string | undefined, runtime: ChildRuntimeConfig, initialGit?: HerdrRemoteGitStatus) { this.owner = owner; this.bridgeForward = bridgeForward; this.bridge = bridge; this.requestedTools = requestedTools; this.model = model; this.runtime = runtime; this.supervisorDir = runtime.supervisorChannelDir; this.#initialGit = initialGit; bridge.adopt((frame) => this.#frame(frame)); if (this.supervisorDir) { this.#replyTimer = setInterval(() => this.#deliverSupervisorReplies(this.supervisorDir!), 50); this.#replyTimer.unref?.(); } }
 	// Runs on a timer, where a throw or an unhandled rejection exits Pi. A reply that can't be read or delivered stays
 	// on disk for the next tick, once its earlier delivery has settled; a lost transport reaches the session through the
 	// bridge failure.
-	#deliverSupervisorReplies(supervisorDir: string) { const replies = path.join(supervisorDir, "replies"); let names: string[]; try { names = fs.existsSync(replies) ? fs.readdirSync(replies) : []; } catch { return; } for (const name of names) { const file = path.join(replies, name); if (this.#repliesInFlight.has(file)) continue; try { const value = JSON.parse(fs.readFileSync(file, "utf8")) as { message?: unknown; requestId?: unknown; error?: unknown }; if (typeof value.message === "string" && typeof value.requestId === "string") { this.#repliesInFlight.add(file); void this.#operation("supervisor-reply", value.message, value.requestId, typeof value.error === "string" ? value.error : undefined).then(() => { fs.rmSync(file, { force: true }); this.#repliesInFlight.delete(file); }).catch(() => { if (!this.windowsLocal) this.#repliesInFlight.delete(file); }); } } catch {} } }
+	#deliverSupervisorReplies(supervisorDir: string) {
+		if (this.windowsLocal) return this.#deliverWindowsReplies(supervisorDir);
+		const replies = path.join(supervisorDir, "replies"); let names: string[]; try { names = fs.existsSync(replies) ? fs.readdirSync(replies) : []; } catch { return; } for (const name of names) { const file = path.join(replies, name); if (this.#repliesInFlight.has(file)) continue; try { const value = JSON.parse(fs.readFileSync(file, "utf8")) as { message?: unknown; requestId?: unknown; error?: unknown }; if (typeof value.message === "string" && typeof value.requestId === "string") { this.#repliesInFlight.add(file); void this.#operation("supervisor-reply", value.message, value.requestId, typeof value.error === "string" ? value.error : undefined).then(() => { fs.rmSync(file, { force: true }); this.#repliesInFlight.delete(file); }).catch(() => { if (!this.windowsLocal) this.#repliesInFlight.delete(file); }); } } catch {} } }
+	// Windows uses the authenticated, full-duplex bridge for answers. Typing a slash command
+	// into a busy pane can queue the answer behind the very tool call that is waiting for it.
+	#deliverWindowsReplies(dir: string) {
+		if (this.#aborted || this.#disposed || this.#reconnecting || this.bridge.failed) return;
+		for (const [id, ask] of this.#questions) {
+			const prompt = this.#operations.get(ask.turnId);
+			if (!prompt || prompt.settled || prompt.aborted || ask.turnId !== this.#receipt?.requestId) continue;
+			const now = Date.now();
+			// Native Pi can renew a question while its notice is queued behind the parent's turn.
+			if (now > ask.expiresAt) ask.expiresAt = extendedSupervisorDeadline(ask.file, ask.expiresAt);
+			if (now > ask.expiresAt) {
+				prompt.unconfirmed = "supervisor request expired";
+				prompt.settled = true;
+				prompt.reject(new Error("Supervisor request expired before delivery was confirmed."));
+				return;
+			}
+			if (ask.sent) continue;
+			const file = path.join(dir, "replies", `${id}.json`);
+			if (!fs.existsSync(file)) continue;
+			let reply: Record<string, unknown>;
+			try { reply = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; }
+			if (!reply || reply.type !== "subagent.supervisor.reply" || reply.requestId !== id || reply.turnId !== ask.turnId
+				|| reply.runId !== this.runtime.runId || reply.orchestratorSessionId !== this.identity.parentSessionId || reply.nativeSessionId !== this.identity.nativeSessionId
+				|| typeof reply.createdAt !== "number" || reply.createdAt < ask.createdAt || reply.createdAt > now
+				|| typeof reply.expiresAt !== "number" || reply.expiresAt < now || reply.expiresAt < ask.expiresAt
+				|| typeof reply.message !== "string" || (!reply.message.trim() && !reply.error) || (reply.error !== undefined && typeof reply.error !== "string")) continue;
+			ask.expiresAt = reply.expiresAt;
+			ask.sent = reply.error !== undefined ? "failed" : reply.refused === true ? "refused" : "answered";
+			try {
+				this.bridge.supervisorDelivered(id, { turnId: ask.turnId, message: reply.message, expiresAt: reply.expiresAt, refused: ask.sent === "refused", error: reply.error });
+			} catch (error) { this.bridge.fail(error as Error); }
+		}
+	}
 	get host(): PlacementPaneHost<C> { return this.owner.host; }
 	get identity(): HerdrRunIdentity { return this.owner.identity!; } set identity(value: HerdrRunIdentity) { this.owner.identity = value; }
 	get connection(): C { return this.owner.connection; } set connection(value: C) { this.owner.connection = value; }
@@ -147,15 +201,17 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	// Re-authentication proves the source of replayed evidence, not a grant to send new input.
 	#observationOnly = false;
 	#receipt?: HerdrRequestReceipt;
-	#record(requestId: string, state: HerdrRequestReceipt["state"]) {
+	readonly #answeredQuestions = new Set<string>();
+	readonly #questions = new Map<string, { turnId: string; file: string; createdAt: number; expiresAt: number; sent?: "answered" | "refused" | "failed" }>();
+	#record(requestId: string, state: HerdrRequestReceipt["state"], supervisorRequestId?: string, reason?: string) {
 		if (!this.windowsLocal) return;
 		const { parentSessionId, nativeSessionId, runtimeDir } = this.identity;
 		const runId = this.runtime.runId;
 		if (!parentSessionId || !runId) throw new Error("Windows Pi request has no native owner.");
 		const acceptanceObserved = state === "accepted" || state === "settled" || (this.#receipt?.requestId === requestId && this.#receipt.acceptanceObserved);
-		const receipt = { parentSessionId, runId, nativeSessionId, requestId, state, acceptanceObserved };
-		this.#receipt = receipt;
-		try { writePrivateAtomicJson(path.join(runtimeDir, "receipt.json"), receipt); }
+		supervisorRequestId ??= this.#receipt?.requestId === requestId ? this.#receipt.supervisorRequestId : undefined;
+		const receipt = { parentSessionId, runId, nativeSessionId, requestId, state, acceptanceObserved, ...(supervisorRequestId ? { supervisorRequestId } : {}), ...(reason ? { reason } : {}) };
+		try { writePrivateAtomicJson(path.join(runtimeDir, "receipt.json"), receipt); this.#receipt = receipt; }
 		catch { throw new Error(`Windows Pi request ${requestId}: cannot persist receipt. Check the existing Tab; do not redispatch.`); }
 	}
 	// A terminal message alone must not arm the parent's final drain while Pi still has work queued.
@@ -171,47 +227,121 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 			operation.accepted = true;
 		}
 		if (this.windowsLocal && (frame.type === "event" || frame.type === "settled") && (!operation?.accepted || operation.settled)) return;
-		if (frame.type === "supervisor-request" && this.supervisorDir && typeof frame.requestId === "string") this.#relaySupervisor(frame);
+		if (frame.type === "supervisor-request") this.#relaySupervisor(frame);
+		if (this.windowsLocal && frame.type === "supervisor-answered" && typeof frame.requestId === "string") {
+			const ask = this.#questions.get(frame.requestId);
+			if (!ask?.sent || ask.turnId !== frame.turnId || ask.turnId !== this.#receipt?.requestId) return;
+			const prompt = this.#operations.get(ask.turnId);
+			if (!prompt || prompt.settled || prompt.aborted) return;
+			prompt.finalAssistant = undefined;
+			if (ask.sent !== "answered") prompt.decision = { id: frame.requestId, state: ask.sent };
+			this.#questions.delete(frame.requestId);
+			this.#answeredQuestions.add(frame.requestId);
+			const next = this.#questions.keys().next().value;
+			this.#record(ask.turnId, next ? "waiting" : "accepted", next ?? frame.requestId);
+			try { fs.rmSync(path.join(this.supervisorDir!, "replies", `${frame.requestId}.json`), { force: true }); } catch { /* Never resend after acknowledgement. */ }
+		}
 		if (frame.type === "event" && frame.event && typeof frame.event === "object") {
 			const event = frame.event as ChildSessionEvent, message = event.message as AgentMessage | undefined;
+			if (operation && event.type === "turn_start") operation.finalAssistant = undefined;
 			if (event.type === "message_end" && message) {
 				this.#messages.push(message);
-				if (operation && message.role === "assistant") operation.finalAssistant = message;
+				if (operation) operation.finalAssistant = message.role === "assistant" ? message : undefined;
 			}
 			for (const listener of this.#listeners) listener(event);
 		}
 		if (frame.type === "settled" && typeof frame.requestId === "string") {
 			if (this.windowsLocal && operation) {
+				// Escape can leave queued input. Drain it without crediting a later stop to the aborted work.
+				operation.aborted ||= frame.aborted === true;
 				if (frame.idle !== true || frame.pending !== false) return;
-				// A replayed or unrelated final message is not a result for this turn.
-				if (!operation.finalAssistant || !isDeepStrictEqual(frame.finalAssistant, operation.finalAssistant)) {
+				if (this.#questions.size && !this.#aborted && !operation.aborted) return;
+				const { state, reason } = operation.decision
+					? { state: operation.decision.state, reason: `supervisor request ${operation.decision.id}` }
+					: operation.aborted ? { state: "aborted" as const, reason: "Pi aborted the turn" }
+					: windowsSettlement(frame, operation.finalAssistant, this.#aborted);
+				this.#record(frame.requestId, state, operation.decision?.id, reason);
+				if (state !== "settled") {
+					if (frame.finalGit && typeof frame.finalGit === "object") this.#finalGit = frame.finalGit as HerdrRemoteGitStatus;
 					operation.settled = true;
-					operation.reject(new Error("Windows Pi settled without a matching result for the accepted request."));
+					const outcome = state === "unknown" ? "accepted, result unknown" : state;
+					operation.reject(new Error(`Windows Pi request ${frame.requestId}: ${outcome} (${reason}). Check the existing Tab and private run record; do not redispatch.`));
 					return;
 				}
-				this.#record(frame.requestId, "settled");
 			}
 			if (frame.finalAssistant && typeof frame.finalAssistant === "object") { const message = frame.finalAssistant as AgentMessage; if (!this.windowsLocal && !this.#messages.includes(message)) this.#messages.push(message); }
 			if (frame.finalGit && typeof frame.finalGit === "object") this.#finalGit = frame.finalGit as HerdrRemoteGitStatus;
 			if (operation && !operation.settled) { operation.accepted = true; operation.settled = true; if (frame.idle === true && frame.pending === false) operation.resolve(); else operation.reject(new Error("Remote Pi did not settle with an empty native queue.")); } for (const listener of this.#listeners) listener({ type: "agent_settled" });
 		}
 	}
-	#relaySupervisor(frame: HerdrPiFrame) { if (!this.supervisorDir || typeof frame.requestId !== "string") return; const reason = frame.reason; if (reason !== "need_decision" && reason !== "interview_request" && reason !== "progress_update") return; const createdAt = Date.now(); const file = path.join(this.supervisorDir, "requests", `${path.basename(frame.requestId)}.json`); const request = { type: "subagent.supervisor.request", id: frame.requestId, createdAt, ...(reason !== "progress_update" ? { expiresAt: createdAt + 10 * 60_000 } : {}), reason, message: typeof frame.message === "string" ? frame.message : "", ...(frame.interview && typeof frame.interview === "object" ? { interview: frame.interview } : {}), expectsReply: reason !== "progress_update", runId: this.runtime.runId ?? this.identity.runId, agent: this.runtime.agent ?? "remote", childIndex: this.runtime.childIndex ?? 0, orchestratorSessionId: this.runtime.orchestratorSessionId };
+	#relaySupervisor(frame: HerdrPiFrame) {
+		if (typeof frame.requestId !== "string") return;
+		const reason = frame.reason, id = frame.requestId;
+		if (reason !== "need_decision" && reason !== "interview_request" && reason !== "progress_update") return;
+		const turnId = this.windowsLocal && typeof frame.turnId === "string" ? frame.turnId : undefined;
+		if (this.windowsLocal) {
+			const operation = turnId && this.#operations.get(turnId);
+			if (!operation || !operation.accepted || operation.settled || operation.aborted || this.#aborted || turnId !== this.#receipt?.requestId
+				|| !/^sup_[a-zA-Z0-9_-]{1,80}$/u.test(id) || this.#questions.has(id) || this.#answeredQuestions.has(id)) return;
+			if (!this.supervisorDir || this.runtime.orchestratorSessionId !== this.identity.parentSessionId) {
+				operation.unconfirmed = "supervisor unavailable";
+				operation.settled = true;
+				operation.reject(new Error(operation.unconfirmed));
+				return;
+			}
+		}
+		if (!this.supervisorDir) return;
+		const createdAt = Date.now(), expiresAt = createdAt + 10 * 60_000;
+		const file = path.join(this.supervisorDir, "requests", `${path.basename(id)}.json`);
+		const request = {
+			type: "subagent.supervisor.request", id, createdAt, ...(reason !== "progress_update" ? { expiresAt } : {}),
+			reason, message: typeof frame.message === "string" ? frame.message : "", expectsReply: reason !== "progress_update",
+			...(frame.interview && typeof frame.interview === "object" ? { interview: frame.interview } : {}),
+			runId: this.runtime.runId ?? this.identity.runId, agent: this.runtime.agent ?? "remote", childIndex: this.runtime.childIndex ?? 0,
+			orchestratorSessionId: this.runtime.orchestratorSessionId,
+			...(turnId ? { turnId, nativeSessionId: this.identity.nativeSessionId, toolCallId: frame.toolCallId } : {}),
+		};
 		// The parent's stale-channel cleanup removes an idle channel's empty directories after a minute.
 		ensureSupervisorChannelDir(this.supervisorDir);
-		try { fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600, flag: "wx" }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; const existing = JSON.parse(fs.readFileSync(file, "utf8")) as { id?: unknown; reason?: unknown }; if (existing.id !== frame.requestId || existing.reason !== reason) throw new Error("Supervisor relay identity changed during replay."); } if (reason === "progress_update") this.bridge.supervisorDelivered(frame.requestId); }
+		try { fs.writeFileSync(file, JSON.stringify(request), { mode: 0o600, flag: "wx" }); }
+		catch (error) {
+			if (this.windowsLocal || (error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const existing = JSON.parse(fs.readFileSync(file, "utf8")) as { id?: unknown; reason?: unknown };
+			if (existing.id !== id || existing.reason !== reason) throw new Error("Supervisor relay identity changed during replay.");
+		}
+		if (reason === "progress_update") this.bridge.supervisorDelivered(id);
+		else if (turnId) {
+			this.#questions.set(id, { turnId, file, createdAt, expiresAt });
+			this.#record(turnId, "waiting", id);
+		}
+	}
+	#withdrawQuestions(turnId: string) {
+		for (const [id, question] of this.#questions) if (question.turnId === turnId) {
+			this.#questions.delete(id);
+			try { fs.rmSync(question.file, { force: true }); } catch { /* The parent also checks for inactive runs. */ }
+		}
+	}
 	async #operation(operation: string, text?: string, supervisorId?: string, supervisorError?: string): Promise<void> {
 		const requestId = `${++this.#sequence}_${randomBytes(5).toString("hex")}`;
 		const prompt = operation === "prompt", windows = this.windowsLocal;
 		if (windows && (this.#observationOnly || this.owner.snapshot?.connection === "unknown")) throw new Error("Windows Pi recovery is read-only. Verify control of the original Tab; do not redispatch.");
 		if (windows && (this.#disposed || this.#reconnectFailure)) throw new Error("Windows Pi connection unknown; do not redispatch.");
+		if (windows && prompt && (this.#operations.size || this.#aborted || this.#receipt && this.#receipt.state !== "settled")) {
+			throw new Error("Windows Pi already has an active or unresolved request. Check the existing Tab; do not redispatch.");
+		}
+		const turnId = windows && !prompt ? this.#receipt?.requestId : undefined;
+		const target = turnId ? this.#operations.get(turnId) : undefined;
+		if (windows && !prompt && (!target?.accepted || target.settled || target.aborted)) {
+			if (operation === "abort") return;
+			throw new Error("No active Windows Pi request for this input. Check the retained Tab.");
+		}
 		const completion = prompt ? new Promise<void>((resolve, reject) => this.#operations.set(requestId, { resolve, reject, accepted: false, settled: false })) : Promise.resolve();
 		// Reconciliation can reject the receipt before the control RPC returns.
 		completion.catch(() => {});
 		try {
 			try {
-				const prepared = await Promise.race([this.bridge.prepare(requestId, operation, text, supervisorId, supervisorError), this.bridge.failure]);
-				if (windows && (this.#disposed || this.#observationOnly || prepared.nativeSessionId !== this.identity.nativeSessionId)) throw new Error("Unexpected Windows Pi session.");
+				const prepared = await Promise.race([this.bridge.prepare(requestId, operation, text, supervisorId, supervisorError, turnId), this.bridge.failure]);
+				if (windows && (this.#disposed || this.#observationOnly || target?.settled || target?.aborted || prepared.nativeSessionId !== this.identity.nativeSessionId)) throw new Error("Unexpected Windows Pi session.");
 				if (prompt) this.#record(requestId, "submitted");
 				await this.host.prompt(this.connection, this.identity, `/pi-subagents-bridge ${requestId}`, { stopped: () => this.#observationOnly || (operation !== "abort" && (this.#aborted || this.#disposed)) });
 			} catch (error) {
@@ -223,13 +353,24 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 		} catch (error) {
 			const pending = this.#operations.get(requestId);
 			if (pending) pending.settled = true;
-			if (!windows) throw error;
-			if (prompt && (this.#receipt?.requestId !== requestId || this.#receipt.state !== "unknown")) this.#record(requestId, "unknown");
-			throw new Error(`Windows Pi request ${requestId}: ${pending?.accepted ? "accepted, result unknown" : "acceptance unknown"}. Check the existing run and Tab; do not redispatch.`);
-		} finally { if (prompt) this.#operations.delete(requestId); }
+			if (!windows || (this.#receipt?.requestId === requestId && this.#receipt.reason)) throw error;
+			const reason = pending?.unconfirmed ? `${pending.unconfirmed}, result unknown` : pending?.accepted ? "accepted, result unknown" : "acceptance unknown";
+			if (prompt && (this.#receipt?.requestId !== requestId || this.#receipt.state !== "unknown")) this.#record(requestId, "unknown", undefined, reason);
+			throw new Error(`Windows Pi request ${requestId}: ${reason}. Check the existing run and Tab; do not redispatch.`);
+		} finally {
+			if (prompt) {
+				this.#withdrawQuestions(requestId);
+				this.#operations.delete(requestId);
+			}
+		}
 	}
 	subscribe(listener: (event: ChildSessionEvent) => void) { this.#listeners.add(listener); return () => this.#listeners.delete(listener); }
-	prompt(text: string) { return this.#operation("prompt", text); } steer(text: string) { return this.#operation("steer", text); } followUp(text: string) { return this.#operation("follow-up", text); } async abort() { this.#aborted = true; await this.#operation("abort"); }
+	prompt(text: string) { return this.#operation("prompt", text); } steer(text: string) { return this.#operation("steer", text); } followUp(text: string) { return this.#operation("follow-up", text); }
+	async abort() {
+		if (this.windowsLocal && (this.#aborted || this.#disposed)) return;
+		this.#aborted = true;
+		await this.#operation("abort");
+	}
 	async dispose() {
 		if (this.#disposed) return;
 		this.#disposed = true;

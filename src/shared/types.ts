@@ -1811,7 +1811,10 @@ export interface HerdrRequestReceipt {
 	runId: string;
 	nativeSessionId: string;
 	requestId: string;
-	state: "submitted" | "accepted" | "settled" | "unknown";
+	state: "submitted" | "accepted" | "waiting" | "settled" | "refused" | "aborted" | "failed" | "unknown";
+	supervisorRequestId?: string;
+	/** Diagnostic category only. Provider, prompt and reply bodies stay out of the receipt. */
+	reason?: string;
 	acceptanceObserved: boolean;
 }
 
