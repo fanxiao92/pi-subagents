@@ -182,6 +182,8 @@ The DTO intentionally never exposes run, async, or tool IDs. Clients must ignore
 
 `data.asyncSnapshot` is a separate bounded projection included on successful status replies when available. Its `runs[].id` contains the async run id; unlike the fleet DTO, it is not an opaque display key. A workflow child with its own async run is listed under its workflow as a step node whose `id` is the lane key; that node's `runId` is the child's async run id. Fleet keys remain opaque and must not be interpreted as run or async identifiers.
 
+When the original Windows parent recovers an unstarted completion notice, `asyncSnapshot` can include the verified `complete` run with its `attached` Herdr Tab. A checkout workflow has no Tab of its own: its verified children carry the handles. This bounded, session-local observation is not an active Fleet entry, a new result, or authority to control or close a window. Use `subagent:jobs-changed` to refresh status and verify the current window identities before displaying them.
+
 ### Scope
 
 `pi.events` is in-process only. It does not reach separate Pi processes or child subagents; use the file lifecycle artifacts or `pi-intercom` for cross-process coordination.
@@ -671,13 +673,15 @@ Each completion notice is a custom message with `customType: "subagent-notify"`.
 - `runId`: the finished run's id. For a workflow it equals `workflowRunId`.
 - `nativeMachine`: for a Windows Herdr Tab, the runner's `receipt` (parent Pi UUID, run, child session, request, state and observed acceptance) and available `initialGit` / `finalGit` evidence. The model sees the run, child, request and available HEAD pair in that result's text. A settled request is not parent acceptance or authorization to redispatch.
 - `workflowRunId`: set only for workflows.
-- `childRuns`: `{ runId, workflowKey?, agent?, status }` for each workflow, chain or parallel child.
+- `childRuns`: `{ runId, workflowKey?, agent?, status, nativeMachine? }` for each workflow, chain or parallel child. A Windows checkout workflow keeps each child's native receipt and available Git evidence here, under one coordinator notice.
 - `childOutputs`: the per-child saved output paths of a workflow.
 - `source`, `durationMs`, `asyncDir`, `workflowReceiptPath`, `handoffPath`, and `sessionLabel` with `sessionValue` (a session file, share URL or share error).
 
 Entries can also carry other values the notice text is built from, such as `scheduleOrigin` and `watchdogBlockers`. The output previews are only in `content`.
 
-Detached children do not stop when the session does. They are the host process's children, not the session's, so the run keeps going, completes, and notifies nobody. What is lost is the notification, not the work.
+Detached children do not stop when the session does. They are the host process's children, not the session's, so the run can finish without notifying a live parent.
+
+For Windows Herdr Tabs, the original session can recover an undelivered result. The watcher checks the run directory, session file or ID, parent UUID, child Pi session and latest private Bridge receipt. A detached foreground receipt uses the placed-run journal instead of an async status. A pending `subagent-notify` wake with a Tab receipt is recorded before enqueueing. On restart the notifier checks the active branch for the delivered message and revalidates the receipt before replaying a missing wake. Concurrent managers cannot both claim that wake. This is notice recovery, not proof of parent acceptance. Never derive a result or permission to control a window from a lifecycle event, an inherited session or a matching pane handle.
 
 This matters because "is the parent busy?" is the wrong idle signal. A parent that launches a detached run and hands control back — which is what the async launch output tells it to do — is not prompting, streaming, compacting, or running a shell command. A host that reaps sessions on those signals alone will dispose exactly the session that was waiting to be woken.
 

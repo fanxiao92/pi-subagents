@@ -104,7 +104,12 @@ export function registerWindowsChildControl(pi: ExtensionAPI, binding: ChildBind
 		guidance.push({ operation, text, images });
 	};
 	const status = () => ({ ok: true, state: manual ? "manual" : "automatic", runId, requestId });
-	const remember = () => writePrivateAtomicJson(path.join(dir, "control.json"), { ...status(), parentSessionId: launch.parentSessionId, nativeSessionId: sessionId });
+	// Private routing proof only. An attached runner and a retained child must never
+	// both deliver the same receipt. A hold without a new turn keeps the last route.
+	let deliveryId: string | undefined;
+	const remember = () => writePrivateAtomicJson(path.join(dir, "control.json"), {
+		...status(), parentSessionId: launch.parentSessionId, nativeSessionId: sessionId, ...(!manual && deliveryId ? { deliveryId } : {}),
+	});
 	// While a prompt is live the runner writes the receipt. After settlement the retained
 	// Pi owns subsequent turns, but can advance only its own last acknowledged request.
 	const advance = (previous: string | undefined, state: HerdrRequestReceipt["state"], reason?: string) => {
@@ -159,6 +164,7 @@ export function registerWindowsChildControl(pi: ExtensionAPI, binding: ChildBind
 			const latest = requestId;
 			publishing = true;
 			if (!await binding.release(latest, settled)) return refuse("delivery-unknown");
+			deliveryId = runId;
 			base = latest;
 			publishing = false;
 			if (revision !== expected || check()) return refuse("changed");
@@ -178,6 +184,7 @@ export function registerWindowsChildControl(pi: ExtensionAPI, binding: ChildBind
 				mode: "single", agent, state: "complete", success: true, exitCode: 0, timestamp: Date.now(), sessionFile: binding.sessionFile(),
 				summary: `Herdr ${runId} / ${requestId}\n${output}`, results: [{ runId, agent, output, outputState: "present", success: true, nativeMachine }],
 			});
+			deliveryId = requestId;
 			base = requestId;
 			publishing = false;
 		}
@@ -199,7 +206,7 @@ export function registerWindowsChildControl(pi: ExtensionAPI, binding: ChildBind
 	});
 	return {
 		get manual() { return manual; }, get latest() { return requestId; }, take, queue,
-		prompt(id: string, name?: string) { base = requestId = id; agent = name; result = undefined; terminalFailure = undefined; },
+		prompt(id: string, name?: string) { base = requestId = id; deliveryId = undefined; agent = name; result = undefined; terminalFailure = undefined; },
 		message(message: AgentMessage) {
 			result = undefined;
 			if (message.role === "user" && inputs.length) {

@@ -153,7 +153,7 @@ export interface ChildSession {
 	readonly contextWindow?: number;
 	readonly machineEvidence?: { provider: PlacementMachineReference["provider"]; machineId: string; receipt?: import("../../shared/types.ts").HerdrRequestReceipt; initial?: HerdrRemoteGitStatus; final?: HerdrRemoteGitStatus };
 	/** Event-updated pane-native status; reading it performs no network work. */
-	readonly placementSnapshot?: unknown;
+	readonly placementSnapshot?: { identity?: { runId: string } };
 	readonly herdrTab?: import("../../shared/types.ts").HerdrTab;
 	/** Set by the foreground host once the run detached; factory disposal leaves such children running. */
 	detached?: boolean;

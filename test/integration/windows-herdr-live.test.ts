@@ -8,10 +8,12 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SocketRpcClient } from "../../src/runs/shared/herdr-connection.ts";
+import { resultPayloadPathForIndexedRun, resultPayloadPathForSessionRun } from "../../src/runs/background/result-files.ts";
 import { acquireTaskWorktree } from "../../src/runs/shared/worktree.ts";
 import { readParallelHandoffManifest, taskHandoffPath } from "../../src/runs/shared/parallel-handoff.ts";
 import type { SingleResult } from "../../src/shared/types.ts";
 import { continuationFixture } from "../support/windows-herdr-continuation.ts";
+import { recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 
 // Opt in only. The Pi CLIs, Herdr TUI server, tool calls and Git checkouts are real.
 // A loopback model supplies deterministic completions. No Pi events or results are injected.
@@ -24,8 +26,8 @@ async function until<T>(read: () => T | Promise<T>, what: string): Promise<NonNu
 }
 
 // A missing writer, a reused PID or an inaccessible process is not proof of exit.
-function writersExited(log: string, background: boolean, children: number): boolean {
-	const expected = new Map([["parent", 1], ["child", children], ["runner", background ? children : 0]]);
+function writersExited(log: string, background: boolean, children: number, reopened = false): boolean {
+	const expected = new Map([["parent", reopened ? 2 : 1], ["child", children], ["runner", background ? children : 0]]);
 	const pids = new Set<number>();
 	for (const entry of log.trimEnd().split("\n")) {
 		const match = /^(parent|child|runner):([1-9]\d*)$/u.exec(entry);
@@ -41,24 +43,45 @@ function writersExited(log: string, background: boolean, children: number): bool
 	return [...expected.values()].every(count => count === 0);
 }
 
+test("recovery writer accounting requires both distinct parent processes to have exited only on reopen", t => {
+	t.mock.method(process, "kill", ((pid: number, signal?: NodeJS.Signals | 0) => {
+		assert.equal(signal, 0);
+		if (pid === 55) return true;
+		throw Object.assign(new Error("exited"), { code: "ESRCH" });
+	}) as typeof process.kill);
+	const log = "parent:11\nrunner:22\nchild:33\n";
+	assert.equal(writersExited(log, true, 1), true);
+	assert.equal(writersExited(log + "parent:44\n", true, 1, true), true);
+	assert.equal(writersExited(log + "parent:44\n", true, 1), false);
+	for (const extra of ["", "parent:11\n", "parent:55\n", "parent:44\nparent:66\n"]) {
+		assert.equal(writersExited(log + extra, true, 1, true), false);
+	}
+});
+
 const scenarios = [
 	"foreground", "background", "wrong-channel", "interrupted", "lost-result",
 	"lost-tool", "decision", "decision-handback", "decision-takeover", "refused", "aborted", "failed",
 	"parallel", "parallel-background", "parallel-conflict", "parallel-interrupted", "parallel-handback",
 	"idle-resume", "busy-follow-up", "handback", "in-flight", "async-handback",
+	...recoveryCases,
 ] as const;
 const host = process.env.PI_SUBAGENTS_WINDOWS_HERDR_HOST;
-for (const scenario of scenarios) for (const shell of scenario === "foreground" || scenario === "parallel" ? ["PowerShell", "Git Bash"] : scenario === "parallel-interrupted" || scenario === "async-handback" ? ["PowerShell"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled || (scenario.startsWith("parallel") && !host) }, async (t) => {
+for (const scenario of scenarios) for (const shell of scenario === "foreground" || scenario === "parallel" ? ["PowerShell", "Git Bash"] : scenario === "parallel-interrupted" || scenario === "async-handback" ? ["PowerShell"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled || ((scenario.startsWith("parallel") || scenario === "offline-handback") && !host) }, async (t) => {
 	const parallel = scenario.startsWith("parallel"), interrupted = scenario === "parallel-interrupted";
 	const asyncBatch = scenario === "parallel-background", parallelHandback = scenario === "parallel-handback";
 	const takeover = scenario === "decision-takeover";
 	const manual = scenario.endsWith("handback") || scenario === "in-flight" || takeover;
-	const useHost = parallel || (manual && !!host);
-	if (useHost) assert.ok(host && fs.statSync(host).isFile(), "Set PI_SUBAGENTS_WINDOWS_HERDR_HOST to the isolated pi-herdr-subagents src/index.js");
+	const recoveryCase = recoveryCases.some(name => name === scenario);
+	const withHost = parallel || (!!host && (manual || recoveryCase));
+	if (withHost) {
+		assert.ok(host && fs.statSync(host).isFile(), "Set PI_SUBAGENTS_WINDOWS_HERDR_HOST to the isolated pi-herdr-subagents src/index.js");
+		t.diagnostic(`host ${path.resolve(host)}`);
+	}
 	const approved = scenario === "decision" || scenario === "decision-handback";
 	const refused = scenario === "refused", aborted = scenario === "aborted" || takeover, decision = approved || refused || aborted;
 	const continuation = scenario === "idle-resume" || scenario === "busy-follow-up";
-	const background = scenario === "background" || scenario === "lost-tool" || continuation || scenario === "async-handback", fault = scenario === "wrong-channel" || scenario === "interrupted";
+	const background = scenario === "background" || scenario === "lost-tool" || continuation || scenario === "async-handback" || recoveryCase;
+	const fault = scenario === "wrong-channel" || scenario === "interrupted";
 	const herdr = executable("herdr.exe"), git = executable("git.exe");
 	assert.equal(execFileSync(herdr, ["--version"], { encoding: "utf8" }).trim(), "herdr 0.9.5");
 	const gitRoot = path.resolve(execFileSync(git, ["--exec-path"], { encoding: "utf8" }).trim(), "../../..");
@@ -82,7 +105,7 @@ for (const scenario of scenarios) for (const shell of scenario === "foreground" 
 		PATH: [bin, path.dirname(process.execPath), path.dirname(git), path.dirname(terminal), system, cmd, path.join(cmd, "WindowsPowerShell", "v1.0")].join(";"),
 		HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, XDG_CONFIG_HOME: root, XDG_STATE_HOME: root,
 		TEMP: root, TMP: root, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "NUL",
-		...(useHost ? { PI_HERDR_MAX_PANES: "2", PI_HERDR_STATUS: "0" } : {}),
+		...(withHost ? { PI_HERDR_MAX_PANES: "2", PI_HERDR_STATUS: "0" } : {}),
 		HERDR_CONFIG_PATH: path.join(config, "config.toml"), HERDR_SESSION: session, TERM: "xterm-256color", PSA_BIN: bin };
 	// Pass PATH explicitly at pane creation. Otherwise portable-pty reloads the registry PATH.
 	// An isolated built package may be tested against another Pi without changing the repository's dependencies.
@@ -103,7 +126,6 @@ if (${scenario === "wrong-channel"}) fs.writeFileSync(path.join(dir, 'manifest.j
 }), {flag:'wx'});
 process.exitCode = 7;`);
 	const interrupt = fault ? `if defined PI_SUBAGENTS_HERDR_BRIDGE (\r\n"${process.execPath}" "${stub}"\r\nexit /b 7\r\n)\r\n` : "";
-	fs.writeFileSync(path.join(bin, "pi.cmd"), `@echo off\r\n${interrupt}"${process.execPath}" "${cli}" --offline --no-approve --no-context-files %*\r\n`);
 	fs.writeFileSync(env.HERDR_CONFIG_PATH, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(terminal)}\nshell_mode = "non_login"\n[update]\nversion_check = false\nmanifest_check = false\n`);
 	for (const cwd of [parent, child]) execFileSync(git, ["init", "-q"], { cwd, env });
 	const proof = randomUUID(), followUp = randomUUID(), continuationId = randomUUID(), reply = path.join(root, "reply.txt");
@@ -136,18 +158,19 @@ process.exitCode = 7;`);
 	const observer = path.join(agent, "observer.ts"), observed = path.join(root, "observed.jsonl");
 	const readEvents = () => fs.existsSync(observed) ? fs.readFileSync(observed, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line)) : [];
 	const fixture = continuation ? continuationFixture(parent, child, scenario === "busy-follow-up", readEvents, until) : undefined;
-	fs.writeFileSync(observer, `import { appendFileSync } from 'node:fs';
+	const recovery = recoveryFixture(scenario, root, child, parent, proof, cli, readEvents, until, withHost, followUp);
+	fs.writeFileSync(path.join(bin, "pi.cmd"), recovery?.launch ?? `@echo off\r\n${interrupt}"${process.execPath}" "${cli}" --offline --no-approve --no-context-files %*\r\n`);
+	fs.writeFileSync(observer, `import { appendFileSync, existsSync } from 'node:fs';
 export default function(pi) {
   if (process.argv[1] !== ${JSON.stringify(cli)}) throw new Error('Wrong test Pi executable');
   const writer = (role, pid) => appendFileSync(${JSON.stringify(writers)}, role + ':' + pid + '\\n');
   // A new session reloads extensions in the same parent process.
-  if (!globalThis.fixtureWriterRecorded) {
-    writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
-    globalThis.fixtureWriterRecorded = true;
-  }
   const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
+  if (!globalThis.__recordedWriter) writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
+  globalThis.__recordedWriter = true;
   if (${parallel}) pi.on('session_start', (_, ctx) => record({status:'session', id:ctx.sessionManager.getSessionId(), pane:process.env.HERDR_PANE_ID, cwd:process.cwd()}));
   if (process.env.PI_SUBAGENTS_HERDR_BRIDGE) {
+    ${recovery?.childObserver ?? ""}
     let answered = false;
     pi.on('message_end', ({message}) => {
       if (message.role === 'assistant') answered = message.content.some(c => c.text === 'interactive ${followUp}');
@@ -173,7 +196,7 @@ export default function(pi) {
     });
     return;
   }
-  ${fixture?.observer ?? ""}
+  ${recovery?.observer ?? fixture?.observer ?? ""}
   if (${scenario === "async-handback"}) {
     pi.events.on('subagent:async-complete', ({id}) => {
       if (id.startsWith('manual_')) record({status: 'handback-queued', id});
@@ -208,6 +231,9 @@ export default function(pi) {
   }
   if (${parallel}) pi.events.on('subagents:rpc:v1:request', ({method, requestId}) => { if (method === 'status' && !requestId.startsWith('probe-')) record({status:'host-probe'}); });
   pi.events.on('task:subagent:lifecycle', ({id, status, herdrTab, workflowKey}) => record({id, status, herdrTab, workflowKey}));
+  if (${asyncBatch}) pi.on('message_start', ({message}, ctx) => {
+    if (message.customType === 'subagent-notify') record({status:'batch-notice', parent:ctx.sessionManager.getSessionId(), runs:message.details.runs});
+  });
   if (${asyncBatch}) pi.events.on('subagent:async-complete', ({runId, mode, state, summary, results}) => {
     if (mode === 'workflow') record({id:runId, status:'batch', state, summary, results:results?.map(({workflowKey,runId,nativeMachine,output}) => ({workflowKey,runId,nativeMachine,output}))});
   });
@@ -215,7 +241,7 @@ export default function(pi) {
     if (mode === 'workflow') return record({id, status:'coordinator'});
     writer('runner', pid);
     record({id, status: 'queued', herdrTab, workflowKey});
-    if (${continuation}) return;
+    if (${continuation || !!recovery}) return;
     let n = 0;
     const timer = setInterval(() => {
       const requestId = 'probe-' + id + '-' + (++n);
@@ -249,7 +275,7 @@ export default function(pi) {
 	const tools = parallel ? "bash" : decision ? "read, contact_supervisor" : "read";
 	fs.writeFileSync(path.join(agent, "agents", "tabcheck.md"), `---\nname: tabcheck\ndescription: Check local evidence\ntools: ${tools}\n---\nReturn the requested evidence.`);
 	const extensions = [integrationFile, entry, observer];
-	if (useHost) extensions.push(path.resolve(host!));
+	if (withHost) extensions.push(path.resolve(host!));
 	if (manual) extensions.push(path.resolve("test/fixtures/herdr-manual-host.ts"));
 	fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "local", defaultThinkingLevel: "off", defaultProjectTrust: "never", extensions, subagents: { asyncByDefault: false } }));
 	const completed = (e: { status: string }) => e.status === "completed" || e.status === "complete";
@@ -286,7 +312,9 @@ export default function(pi) {
 			res.end(JSON.stringify({ error: { message: "Fixture model rejected continuation", type: "invalid_request_error" } }));
 			return;
 		}
-		if (fixture) {
+		if (recovery) {
+			delta = await recovery.respond(isParent, messages);
+		} else if (fixture) {
 			delta = await fixture.respond(isParent, messages);
 		} else if (approved && !isParent && history.includes(continuationId) && !history.includes(followUp)) {
 			automatic++;
@@ -359,6 +387,7 @@ export default function(pi) {
 	const marker = fs.readFileSync(socket, "utf8");
 	assert.equal(marker.split(":")[0], String(server.pid));
 	t.after(async () => {
+		if (recovery && !t.passed) { server.unref(); return retain("unverified recovery; preserve isolated server"); }
 		if (fs.existsSync(socket) && fs.readFileSync(socket, "utf8") === marker && server.exitCode === null) {
 			execFileSync(herdr, ["--session", session, "server", "stop"], { cwd: parent, env, windowsHide: true });
 			await until(() => !fs.existsSync(socket) && (server.exitCode !== null || server.signalCode !== null), "isolated server shutdown");
@@ -378,7 +407,7 @@ export default function(pi) {
 			if (!current.isDirectory() || current.ino === 0n || current.dev !== original.dev || current.ino !== original.ino
 				|| fs.realpathSync.native(root) !== root || !fs.lstatSync(ownerFile).isFile() || fs.readFileSync(ownerFile, "utf8") !== nonce) return retain(reason);
 			reason = "Pi, stub or background writer exit not confirmed";
-			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background, continuation ? 2 : 1)) return retain(reason);
+			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background, continuation ? 2 : 1, scenario === "offline-result" || scenario === "offline-handback")) return retain(reason);
 			reason = "fixture cleanup could not finish";
 			fs.rmSync(root, { recursive: true });
 			t.diagnostic(`cleaned ${path.basename(root)} after server and writer exit`);
@@ -494,6 +523,63 @@ export default function(pi) {
 		assert.equal((await control(running.pane_id, "handback")).requestId, held.requestId);
 		assert.equal(dispatches, 1);
 		assert.equal(deliveries.length, 1);
+		return;
+	}
+	if (recovery) {
+		await recovery.verify(t, initial, snapshot, owner, () => rpc.call("agent.prompt", { target: pane, text: "/reload" }));
+		if (scenario === "offline-handback") {
+			const original = (await snapshot()).agents.find(a => a.name?.startsWith("pi-") && a.workspace_id === owner.workspace_id)!;
+			await until(() => ready(original), "retained child after the first parent action");
+			await rpc.call("agent.prompt", { target: original.pane_id, text: `Confirm ${followUp}` });
+			await until(() => fs.existsSync(reply), "manual child answer before shutdown");
+			const { bridge, answer: held } = await fixtureCommand(original.pane_id, "status");
+			assert.match(bridge, /^[A-Za-z0-9_-]{8,96}$/u);
+			assert.equal(held.state, "manual");
+			assert.match(held.requestId, /^manual_[a-f0-9]{24}$/u);
+			const dir = path.join(agent, "pi-subagents", "herdr-runs", bridge);
+			const launch = JSON.parse(fs.readFileSync(path.join(dir, "launch.json"), "utf8"));
+			const { sessionFile, sessionId, delivery: { resultsDir, pid, completionOwnerId } } = launch.parent;
+			assert.equal(held.runId, launch.sourceRunId);
+			assert.equal(pid, readEvents().find(e => e.status === "bind").pid);
+			for (const location of [resultsDir, sessionFile]) {
+				const relative = path.relative(root, fs.realpathSync.native(location));
+				assert.ok(relative && !path.isAbsolute(relative) && !relative.startsWith(".."));
+			}
+			await rpc.call("agent.prompt", { target: pane, text: "/fixture-park-unread" });
+			await until(() => readEvents().some(e => e.status === "parked" && e.pid === pid && e.parent === sessionId), "original parent parked before publication");
+			const released = await change(original.pane_id, "handback");
+			assert.equal(released.requestId, held.requestId);
+			const indexed = () => resultPayloadPathForIndexedRun(resultsDir, held.requestId);
+			const bySession = () => resultPayloadPathForSessionRun(resultsDir, sessionFile, held.requestId);
+			const file = indexed();
+			assert.ok(file && file === bySession(), "native handback must already be indexed and unread");
+			const payload = JSON.parse(fs.readFileSync(file, "utf8"));
+			assert.partialDeepStrictEqual(payload, { id: held.requestId, runId: held.requestId, sessionId: sessionFile,
+				completionOwnerId, completionOwnerProcess: { pid }, results: [{ runId: held.runId, output: `interactive ${followUp}` }] });
+			assert.deepEqual(payload.results[0].nativeMachine.receipt, JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8")));
+			assert.equal(payload.notificationDeliveredAt, undefined);
+			assert.ok(!fs.readFileSync(sessionFile, "utf8").includes(held.requestId), "no pending notice in the old parent");
+			assert.equal(deliveries.length, 0);
+			assert.doesNotThrow(() => process.kill(pid, 0));
+			fs.writeFileSync(path.join(root, "resume"), held.requestId, { flag: "wx" });
+			const replacement = await recovery.verifyHandback(held.requestId, original);
+			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+			assert.equal(indexed(), undefined);
+			assert.equal(bySession(), undefined);
+			assert.equal(deliveries.length, 1);
+			assert.ok(deliveries[0]!.includes(held.runId) && deliveries[0]!.includes(held.requestId));
+			const restored = await snapshot();
+			assert.equal(restored.tabs.length, initial.tabs.length + 1);
+			assert.equal(restored.focused_pane_id, initial.focused_pane_id);
+			for (const prior of [owner, original]) {
+				const now = restored.agents.find(a => a.pane_id === prior.pane_id);
+				for (const key of ["workspace_id", "tab_id", "terminal_id", "agent_session"] as const) assert.deepEqual(now?.[key], prior[key]);
+			}
+			t.diagnostic(`offline handback ${held.runId}/${held.requestId}: indexed before exit ${pid}, recovered and acknowledged once by ${replacement}; same child ${original.pane_id}`);
+		}
+		const log = fs.readFileSync(path.join(path.dirname(socket), "herdr-server.log"), "utf8");
+		assert.equal(log.includes('method="pane.split"'), false);
+		assert.equal(log.match(/event="pane\.spawned"/gu)?.length, 2);
 		return;
 	}
 	if (fixture) {
@@ -631,7 +717,21 @@ export default function(pi) {
 			await until(() => ready(pi), "interactive child");
 			await rpc.call("agent.prompt", { target: pi.pane_id, text: `Confirm ${followUp}` });
 			await until(() => fs.existsSync(reply) && fs.readFileSync(reply, "utf8") === "seen".repeat(index + 1), "interactive reply");
-			t.diagnostic(`${key} ${runId} ${actual.id} ${pi.tab_id} ${pi.pane_id} ${branch} ${head}`);
+			t.diagnostic(`${key} ${runId} ${actual.id} ${pi.tab_id} ${pi.pane_id} ${pi.terminal_id} ${machine.receipt.requestId} ${branch} ${head}`);
+		}
+		if (asyncBatch) {
+			const notices = readEvents().filter(e => e.status === "batch-notice");
+			assert.equal(notices.length, 1);
+			assert.equal(notices[0].parent, sessions.find(e => e.pane === pane).id);
+			const [coordinator] = notices[0].runs;
+			assert.equal(notices[0].runs.length, 1);
+			assert.equal(coordinator.runId, events.find(e => e.status === "coordinator").id);
+			assert.equal(coordinator.childRuns.length, 2);
+			for (const child of results) {
+				const receipt = coordinator.childRuns.find((r: SingleResult) => r.workflowKey === child.workflowKey)?.nativeMachine?.receipt;
+				assert.deepEqual(receipt, child.nativeMachine?.receipt);
+			}
+			t.diagnostic(`parent=${notices[0].parent} coordinator=${coordinator.runId} dispatch=1 notices=1 children=2 order=task-2,task-1`);
 		}
 		assert.deepEqual(parentState(), baseline);
 		assert.equal((await snapshot()).focused_pane_id, pane);

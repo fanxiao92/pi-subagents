@@ -28,7 +28,7 @@ import { formatTimeoutRecoveryLines, projectTimeoutRecovery } from "../shared/mu
 import { formatWorkflowChecklistText, projectWorkflowChecklist } from "../../workflows/workflow-checklist.ts";
 import type { RawDrainStatusObserver } from "../shared/readonly-drain-observation.ts";
 import { childWatchdogProgressForModel } from "../../watchdog/child-status.ts";
-import { ownerSessionIds } from "../shared/run-ownership.ts";
+import { isTabWorkflow, matchesTabParent, ownerSessionIds } from "../shared/run-ownership.ts";
 
 interface AsyncRunStepSummary {
 	index: number;
@@ -99,6 +99,7 @@ interface AsyncRunStepSummary {
 
 export interface AsyncRunSummary {
 	herdrTab?: AsyncStatus["herdrTab"];
+	herdrWorkflow?: true;
 	id: string;
 	asyncDir: string;
 	toolCallId?: string;
@@ -157,6 +158,7 @@ export interface AsyncRunSummary {
 }
 
 interface AsyncRunListOptions {
+	parentPiSessionId?: string | null;
 	states?: Array<AsyncRunSummary["state"]>;
 	sessionId?: string;
 	limit?: number;
@@ -290,7 +292,7 @@ export function resolveTargetedAsyncRun(asyncDirRoot: string, id: string, sessio
 	}
 	if (sessionId !== undefined) {
 		const status = readStatus(asyncDir);
-		if (!ownerSessionIds(sessionId).has(status?.sessionId)) return canScanAsyncRunPrefix(id) ? { kind: "prefix" } : { kind: "reject" };
+		if (!ownerSessionIds(sessionId).has(status?.sessionId) || (status && !matchesTabParent(status, id, sessionId))) return canScanAsyncRunPrefix(id) ? { kind: "prefix" } : { kind: "reject" };
 	}
 	return { kind: "exact", id };
 }
@@ -427,6 +429,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 	return {
 		id: status.runId || path.basename(asyncDir),
 		...(status.herdrTab ? { herdrTab: status.herdrTab } : {}),
+		...(isTabWorkflow(status) ? { herdrWorkflow: true } : {}),
 		asyncDir,
 		...(status.toolCallId ? { toolCallId: status.toolCallId } : {}),
 		...(status.sessionId ? { sessionId: status.sessionId } : {}),
@@ -598,7 +601,7 @@ export function listAsyncRuns(asyncDirRoot: string, options: AsyncRunListOptions
 			let owned = false;
 			if (owners) {
 				const stored = readStatus(asyncDir);
-				if (stored && !owners.has(stored.sessionId)) {
+				if (stored && (!owners.has(stored.sessionId) || !matchesTabParent(stored, entry, options.sessionId, options.parentPiSessionId))) {
 					observeStatus?.(stored);
 					continue;
 				}
@@ -633,7 +636,7 @@ export function listAsyncRuns(asyncDirRoot: string, options: AsyncRunListOptions
 		// restoration at load from scanning that directory when no active runs
 		// match.
 		if (allowedStates && !allowedStates.has(status.state)) continue;
-		if (owners && !owners.has(status.sessionId)) continue;
+		if (owners && (!owners.has(status.sessionId) || !matchesTabParent(status, entry, options.sessionId, options.parentPiSessionId))) continue;
 		const nestedWarnings: string[] = [];
 		let nestedRoute: NestedRoute | undefined;
 		if (options.reconcile !== false && includeNested) {
