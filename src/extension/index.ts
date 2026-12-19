@@ -866,7 +866,16 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 			|| withLastUiContext(ctx => ctx.hasPendingMessages()) === true,
 		*getPendingDecisions() {
 			for (const request of supervisorChannel.pending.values()) {
-				if (state.asyncJobs.get(request.runId)?.herdrTab) yield request;
+				if (state.asyncJobs.get(request.runId)?.herdrTab) {
+					yield { runId: request.runId };
+					continue;
+				}
+				// A Windows foreground ask detaches to let the parent answer. It never becomes an async job.
+				if (!request.turnId || !request.nativeSessionId || !state.foregroundControls.has(request.runId)) continue;
+				const child = state.foregroundRuns?.get(request.runId)?.children[request.childIndex];
+				if (child?.status === "detached" && child.agent === request.agent) {
+					yield { runId: request.runId, foreground: true };
+				}
 			}
 		},
 		getProjectPaneCount: () => [...(state.herdrProjectPanes?.values() ?? [])].filter((pane) => pane.state === "open").length,

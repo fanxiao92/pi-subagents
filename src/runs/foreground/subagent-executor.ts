@@ -1049,6 +1049,7 @@ function updateRememberedForegroundChild(state: SubagentState, input: { runId: s
 		id: `${input.runId}:${input.index}`,
 		runId: input.runId,
 		source: "foreground",
+		...(input.result.nativeMachine?.receipt ? { results: [{ nativeMachine: input.result.nativeMachine, success }] } : {}),
 		mode: input.mode,
 		agent: input.result.agent,
 		success,

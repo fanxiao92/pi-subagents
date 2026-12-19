@@ -1125,7 +1125,14 @@ export default function registerSubagentNotify(
 		void deliver(result);
 	});
 	const unsubscribeForeground = pi.events.on(SUBAGENT_FOREGROUND_COMPLETE_EVENT, (data) => {
-		void deliver(data as CompletionNotification);
+		const result = data as CompletionNotification;
+		if (result.results?.[0]?.nativeMachine?.receipt) {
+			// Detached foreground events address a child (run:index). Check that address before
+			// using the single Tab's run ID for the same receipt checks and follow-up as async.
+			if (result.source !== "foreground" || result.mode !== "single" || result.results.length !== 1
+				|| !result.runId || result.taskIndex !== 0 || result.id !== `${result.runId}:0`) return;
+			void deliver({ ...result, id: result.runId });
+		} else void deliver(result);
 	});
 
 	return {

@@ -2,6 +2,7 @@ import {
 	SUBAGENT_ASYNC_COMPLETE_EVENT,
 	SUBAGENT_ASYNC_STARTED_EVENT,
 	SUBAGENT_CONTROL_EVENT,
+	SUBAGENT_FOREGROUND_COMPLETE_EVENT,
 } from "../shared/types.ts";
 import { previewDisplayText, sanitizeDisplayText } from "../shared/display-text.ts";
 
@@ -45,8 +46,8 @@ export interface HerdrStatusBridgeOptions {
 	canFinishRun?: (id: string) => boolean;
 	/** A finished child can still owe the parent a notice, queued turn or decision. */
 	hasPendingWork?: () => boolean;
-	/** Native requests that expect a reply, not child activity or progress messages. */
-	getPendingDecisions?: () => Iterable<{ runId: string }>;
+	/** Native asks only. Live foreground children aren't represented in the async run map. */
+	getPendingDecisions?: () => Iterable<{ runId: string; foreground?: boolean }>;
 	/** Current project panes opened by this Pi session. Views are excluded. */
 	getProjectPaneCount?: () => number;
 	runHerdr: (args: readonly string[]) => void | Promise<void>;
@@ -254,7 +255,7 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 	};
 
 	const hasDecision = () => {
-		for (const request of options.getPendingDecisions?.() ?? []) if (runs.has(request.runId)) return true;
+		for (const request of options.getPendingDecisions?.() ?? []) if (request.foreground || runs.has(request.runId)) return true;
 		return false;
 	};
 	const setBlocked = (active: boolean) => {
@@ -359,6 +360,10 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			syncRefreshTimer();
 			publish();
 		});
+		subscribe(SUBAGENT_FOREGROUND_COMPLETE_EVENT, () => {
+			// A held wake may never start a parent turn. Recheck all asks, not just the exiting child.
+			if (blockedRaised && !hasDecision()) setBlocked(false);
+		});
 		subscribe(SUBAGENT_CONTROL_EVENT, (data) => {
 			if (!rootSession) return;
 			const runId = attentionRunId(data);
@@ -374,8 +379,9 @@ export function registerHerdrStatusBridge(options: HerdrStatusBridgeOptions): He
 			clearAttention();
 		},
 		agentSettled() {
-			if (disposed || !busyRaised) return;
-			if (runs.size) return setBlocked(hasDecision());
+			if (!enabled || !rootSession || disposed) return;
+			setBlocked(hasDecision());
+			if (!busyRaised || runs.size) return;
 			syncBusy();
 			syncRefreshTimer();
 			if (!busyRaised) publish();

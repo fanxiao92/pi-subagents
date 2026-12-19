@@ -10,17 +10,20 @@ import { HERDR_PI_PROTOCOL, type HerdrPiFrame } from "../../src/runs/shared/herd
 import { createWindowsRuntime, verifyWindowsBridge, windowsBridgePath, windowsBridgeSecret } from "../../src/runs/shared/windows-herdr.ts";
 import { BridgeChannel, HerdrPiSession } from "../../src/runs/shared/herdr-placed-run.ts";
 import { HerdrTransportError } from "../../src/runs/shared/herdr-connection.ts";
+import { createNativeSupervisorChannel } from "../../src/intercom/native-supervisor-channel.ts";
 
 const runtime = { runId: "parent-run", agent: "worker", childIndex: 0, fanoutChild: false, depth: 1, maxDepth: 1, inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, fast: false };
 const assistant = { role: "assistant", content: [{ type: "text", text: "this turn" }], stopReason: "stop" };
 
 // Exercise the native session and receipt writer, substituting just the control and bridge transports.
-function fixture(t: TestContext, deliver: (send: (type: string, fields?: object) => void) => void, windowsLocal = true) {
+function fixture(t: TestContext, deliver: (send: (type: string, fields?: object) => void) => void, windowsLocal = true, supervisor = true) {
 	const runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-"));
 	t.after(() => fs.rmSync(runtimeDir, { force: true, recursive: true }));
 	const identity = { parentSessionId: "parent", nativeSessionId: "native", runtimeDir, runId: "bridge_run" };
 	let listener: (frame: HerdrPiFrame) => void, requestId: string, cursor = 0;
+	const deliveries: { id: string; answer: Record<string, unknown> }[] = [];
 	const bridge = {
+		supervisorDelivered(id: string, answer: Record<string, unknown>) { deliveries.push({ id, answer }); },
 		failure: new Promise<never>(() => {}),
 		adopt(fn: typeof listener) { listener = fn; return []; },
 		async prepare(id: string) { requestId = id; return { nativeSessionId: "native" }; },
@@ -35,9 +38,9 @@ function fixture(t: TestContext, deliver: (send: (type: string, fields?: object)
 		} },
 		async cleanup() {},
 	} as unknown as HerdrPlacedRunOwner;
-	const session = new HerdrPiSession(owner, { async close() {} }, bridge, undefined, undefined, runtime);
+	const session = new HerdrPiSession(owner, { async close() {} }, bridge, undefined, undefined, supervisor ? { ...runtime, supervisorChannelDir: path.join(runtimeDir, "channel"), orchestratorSessionId: "parent" } : runtime);
 	t.after(() => session.dispose());
-	return { session, prompts, receipt: () => JSON.parse(fs.readFileSync(path.join(runtimeDir, "receipt.json"), "utf8")) };
+	return { session, prompts, deliveries, receipt: () => JSON.parse(fs.readFileSync(path.join(runtimeDir, "receipt.json"), "utf8")) };
 }
 
 test("Windows: a second task cannot create its Tab between the first shell and agent.start", { skip: process.platform !== "win32" }, async t => {
@@ -128,7 +131,7 @@ test("Windows: reject an impostor on the expected pipe without disclosing the pr
 test("Windows: ignore stale and premature delivery; require this request's acceptance and drained queue", async t => {
 	const { session, receipt } = fixture(t, send => {
 		const message = { type: "message_end", message: assistant };
-		const end = { idle: true, pending: false, finalAssistant: assistant };
+		const end = { idle: true, pending: false, aborted: false, finalAssistant: assistant };
 		assert.equal(receipt().state, "submitted");
 		send("event", { event: message });
 		send("settled", end);
@@ -152,11 +155,253 @@ test("Windows: ignore stale and premature delivery; require this request's accep
 	assert.doesNotMatch(JSON.stringify(receipt()), /private-task|this turn/u);
 });
 
+function parentChannel(t: TestContext, dir: string) {
+	const notices: string[] = [];
+	const channel = createNativeSupervisorChannel({ sendMessage: ({ content }: { content: string }) => notices.push(content) } as never,
+		{ supervisorOwnerSessionId: "parent", foregroundControls: new Map(), asyncJobs: new Map() } as never,
+		{ getChannelDirs: () => ({ dirs: [dir] }) });
+	t.after(() => channel.dispose());
+	return { action: channel.runParentAction, notices };
+}
+
+const question = { reason: "need_decision", message: "Which checkout?", requestId: "sup_current", toolCallId: "ask_1", expectsReply: true };
+
+test("Windows: an unreachable supervisor cannot silently discard a blocking question", async t => {
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	}, true, false);
+	await assert.rejects(session.prompt("task"), /supervisor unavailable.*unknown.*do not redispatch/iu);
+	assert.equal(receipt().state, "unknown");
+});
+
+test("Windows: the parent sees only this accepted prompt's question; an unanswered ask holds settlement", async t => {
+	const asked = Promise.withResolvers<void>();
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, requestId: "sup_stale", turnId: "previous" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+		asked.resolve();
+	});
+	const { action, notices } = parentChannel(t, session.supervisorDir!);
+	const attempt = session.prompt("task");
+	await asked.promise;
+	const pending = await action({ action: "pending" });
+	assert.deepEqual(pending.details.pending?.map(p => p.id), [question.requestId]);
+	assert.match(notices[0]!, /parent-run.*worker.*Which checkout/su);
+	assert.ok(notices[0]!.includes(receipt().requestId));
+	await assert.rejects(action({ action: "reply", to: "worker", message: "untargeted answer" }), /replyTo/u);
+	await assert.rejects(action({ action: "reply", replyTo: "sup_stale", message: "late answer" }), /No pending/u);
+	assert.equal(receipt().state, "waiting");
+	assert.equal(receipt().supervisorRequestId, question.requestId);
+	assert.ok(session.hasQueuedMessages());
+	await session.dispose();
+	await assert.rejects(attempt, /unknown/u);
+	await assert.rejects(action({ action: "reply", replyTo: question.requestId, message: "late" }), /withdrawn|no pending/iu);
+});
+
+test("Windows: only a live, matching native reply reaches the waiting child, once, before continuation", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, receipt, deliveries, prompts } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		ready.resolve(send);
+	});
+	const { action } = parentChannel(t, session.supervisorDir!);
+	const attempt = session.prompt("task");
+	const send = await ready.promise, turnId = receipt().requestId;
+	await action({ action: "reply", replyTo: question.requestId, message: "use checkout A" });
+	const file = path.join(session.supervisorDir!, "replies", `${question.requestId}.json`);
+	const valid = JSON.parse(fs.readFileSync(file, "utf8"));
+	for (const invalid of [{ turnId: "old" }, { runId: "other" }, { nativeSessionId: "other" }, { orchestratorSessionId: "other" }, { requestId: "sup_other" }, { createdAt: 1 }, { expiresAt: Date.now() - 1 }]) {
+		fs.writeFileSync(file, JSON.stringify({ ...valid, ...invalid }));
+		t.mock.timers.tick(100);
+		assert.equal(deliveries.length, 0);
+		assert.equal(receipt().state, "waiting");
+	}
+	fs.writeFileSync(file, JSON.stringify(valid));
+	t.mock.timers.tick(150);
+	assert.equal(deliveries.length, 1);
+	assert.equal(deliveries[0]!.id, question.requestId);
+	assert.equal(deliveries[0]!.answer.turnId, turnId);
+	assert.equal(deliveries[0]!.answer.message, "use checkout A");
+	send("supervisor-answered", { requestId: question.requestId, turnId: "old" });
+	assert.equal(receipt().state, "waiting");
+	send("supervisor-answered", { requestId: question.requestId, turnId });
+	assert.equal(receipt().state, "accepted");
+	send("supervisor-request", { ...question, turnId });
+	assert.deepEqual((await action({ action: "pending" })).details.pending, [], "a duplicate notice must not reopen an answered ask");
+	assert.equal(receipt().state, "accepted");
+	send("event", { event: { type: "message_end", message: assistant } });
+	send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	await attempt;
+	assert.equal(receipt().state, "settled");
+	assert.equal(prompts.length, 1);
+});
+
+test("Windows: an acknowledged answer cannot turn pre-decision output into a delivery", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, receipt, deliveries } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		send("event", { event: { type: "message_end", message: assistant } });
+		ready.resolve(send);
+	});
+	const attempt = session.prompt("task");
+	const send = await ready.promise, turnId = receipt().requestId;
+	await parentChannel(t, session.supervisorDir!).action({ action: "reply", replyTo: question.requestId, message: "proceed" });
+	t.mock.timers.tick(50);
+	assert.equal(deliveries.length, 1);
+	send("supervisor-answered", { requestId: question.requestId, turnId });
+	send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	await assert.rejects(attempt, /result unknown/u);
+	assert.equal(receipt().state, "unknown");
+});
+
+test("Windows: an expired answer cannot resume the child or leave a paused run waiting forever", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const asked = Promise.withResolvers<void>();
+	const { session, receipt, deliveries, prompts } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		asked.resolve();
+	});
+	const { action } = parentChannel(t, session.supervisorDir!);
+	const attempt = session.prompt("task");
+	await asked.promise;
+	await action({ action: "reply", replyTo: question.requestId, message: "stale approval" });
+	t.mock.timers.setTime(Date.now() + 11 * 60_000);
+	t.mock.timers.tick(50);
+	assert.equal(deliveries.length, 0);
+	assert.equal(session.hasQueuedMessages(), false);
+	await assert.rejects(attempt, /expired.*unknown.*do not redispatch/u);
+	assert.equal(receipt().state, "unknown");
+	assert.equal(receipt().supervisorRequestId, question.requestId);
+	assert.equal(prompts.length, 1);
+});
+
+test("Windows: a queued continuation cannot reuse the previous turn's clean stop", async t => {
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("event", { event: { type: "agent_end", willRetry: true } });
+		send("settled", { idle: true, pending: true, finalAssistant: assistant });
+		assert.ok(session.hasQueuedMessages());
+		send("event", { event: { type: "turn_start" } });
+		send("event", { event: { type: "message_end", message: { role: "user", content: "follow up" } } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	});
+	await assert.rejects(session.prompt("task"), /result unknown/u);
+	assert.equal(receipt().state, "unknown");
+});
+
+test("Windows: a second prompt cannot supersede the accepted request while a decision is outstanding", async t => {
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, prompts, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		if (prompts.length > 1) {
+			send("settled", { idle: true, pending: false, aborted: true });
+			return;
+		}
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		ready.resolve(send);
+	});
+	const attempt = session.prompt("task");
+	const send = await ready.promise, first = receipt();
+	await assert.rejects(session.prompt("duplicate"), /active.*do not redispatch/u);
+	assert.equal(prompts.length, 1);
+	assert.deepEqual(receipt(), first);
+	send("settled", { idle: true, pending: false, aborted: true });
+	await assert.rejects(attempt, /aborted/u);
+});
+
+test("Windows: a late stop cannot target the retained Pi after the delegated turn", async t => {
+	const { session, prompts, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	});
+	await session.prompt("task");
+	const delivered = receipt();
+	await session.abort();
+	assert.equal(prompts.length, 1);
+	assert.deepEqual(receipt(), delivered);
+});
+
+test("Windows: queued work cannot turn a confirmed abort into a later success", async t => {
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("settled", { idle: true, pending: true, aborted: true });
+		assert.ok(session.hasQueuedMessages());
+		send("event", { event: { type: "turn_start" } });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	});
+	await assert.rejects(session.prompt("task"), /aborted.*do not redispatch/u);
+	assert.equal(receipt().state, "aborted");
+});
+
+test("Windows: Pi's aborted settlement overrides an apparently successful final message", async t => {
+	const { session, receipt, prompts } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, aborted: true, finalAssistant: assistant, finalGit: { dirty: true } });
+	});
+	await assert.rejects(session.prompt("task"), /aborted.*Tab.*do not redispatch/u);
+	assert.equal(receipt().state, "aborted");
+	assert.equal(session.machineEvidence.final?.dirty, true);
+	assert.equal(prompts.length, 1);
+});
+
+test("Windows: only a clean final text stop proves delivery, not a stopped tool turn or a provider error", async t => {
+	for (const [stopReason, state] of [["error", "failed"], ["aborted", "aborted"], ["length", "failed"], ["toolUse", "unknown"], [undefined, "unknown"]]) {
+		const message = { ...assistant, stopReason };
+		const { session, receipt } = fixture(t, send => {
+			send("accepted", { operation: "prompt" });
+			send("event", { event: { type: "message_end", message } });
+			send("settled", { idle: true, pending: false, aborted: false, finalAssistant: message });
+		});
+		await assert.rejects(session.prompt("task"), new RegExp(`${state}.*Tab.*do not redispatch`, "u"));
+		assert.equal(receipt().state, state);
+	}
+});
+
+test("Windows: report why delivery failed without exposing provider text or private paths", async t => {
+	const message = { ...assistant, stopReason: "error", errorMessage: "unsafe provider details" };
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("event", { event: { type: "message_end", message } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: message });
+	});
+	await assert.rejects(session.prompt("task"), error => {
+		assert.match(String(error), /failed.*provider error.*Tab.*do not redispatch/u);
+		assert.doesNotMatch(String(error), /unsafe provider details/u);
+		return true;
+	});
+	assert.equal(receipt().reason, "provider error");
+});
+
+test("Windows: settlement without Pi's abort verdict is not proof of success", async t => {
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, finalAssistant: assistant });
+	});
+	await assert.rejects(session.prompt("task"), /accepted, result unknown/u);
+	assert.equal(receipt().state, "unknown");
+});
+
 test("Windows: refuse a settled assistant that belongs to a different turn", async t => {
 	const { session, receipt } = fixture(t, send => {
 		send("accepted", { operation: "prompt" });
 		send("event", { event: { type: "message_end", message: assistant } });
-		send("settled", { idle: true, pending: false, finalAssistant: { ...assistant, content: [] } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: { ...assistant, content: [] } });
 	});
 	await assert.rejects(session.prompt("private-task"), /accepted, result unknown/u);
 	assert.equal(receipt().state, "unknown");

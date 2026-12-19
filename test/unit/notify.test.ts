@@ -694,6 +694,27 @@ describe("registerSubagentNotify", () => {
 		});
 	});
 
+	it("queues one detached Windows decision result for its original parent without steering a busy turn", () => {
+		const { events, sent, notifier } = createPi("parent-file");
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const receipt = { parentSessionId: "parent", runId: "task", nativeSessionId: "child", requestId: "1_ab12345678", supervisorRequestId: "sup_question", state: "settled", acceptanceObserved: true };
+		const result = {
+			id: "task:0", runId: "task", taskIndex: 0, source: "foreground", mode: "single", sessionId: "parent-file",
+			agent: "worker", success: true, summary: "Verified", results: [{ nativeMachine: { receipt } }],
+		};
+		for (const changed of [{ id: "other:0" }, { taskIndex: 1 }, { runId: "other" }, { id: "other:0", runId: "other" },
+			{ results: [{ nativeMachine: { receipt: { ...receipt, parentSessionId: "old" } } }] },
+			{ results: [{ nativeMachine: { receipt: { ...receipt, state: "waiting" } } }] }]) {
+			events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, { ...result, ...changed });
+		}
+		assert.equal(sent.length, 0);
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, result);
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, result);
+		assert.equal(sent.length, 1);
+		assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+		assert.match((sent[0]!.message as { content: string }).content, /Verified.*task.*child.*1_ab12345678.*settled/su);
+	});
+
 	it("does not deliver detached foreground completion to another active session", () => {
 		const { events, sent } = createPi("session-2");
 		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, {
