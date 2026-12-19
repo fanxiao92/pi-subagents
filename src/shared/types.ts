@@ -508,6 +508,20 @@ export interface ParallelHandoffGroup {
 	children: ParallelHandoffChild[];
 	/** Optional launch identities for pending groups before child results settle. */
 	laneBindings?: ParallelHandoffLaneBinding[];
+	/** Explicit pre-launch task allocation. Only a returned write grant is reusable. */
+	taskWorktree?: {
+		spec: string;
+		task: string;
+		parentSessionId: string;
+		checkoutId: string;
+		baseRef?: string;
+		writerId: string | null;
+		release?: {
+			state: "removing" | "released";
+			writerId: string; writerPid: number; requestId: string; nativeSessionId: string;
+			commit: string; integrationBranch: string; expectedHead: string;
+		};
+	};
 	cleanup: {
 		state: "complete" | "partial";
 		tasks: ParallelHandoffCleanupTask[];
@@ -1328,7 +1342,7 @@ export interface SingleResult {
 	usage: Usage;
 	model?: string;
 	/** Authoritative before/after Git evidence captured by a pane-native remote machine. */
-	nativeMachine?: { provider: PlacementMachineReference["provider"]; machineId: string; initialGit?: HerdrRemoteGitStatus; finalGit?: HerdrRemoteGitStatus };
+	nativeMachine?: { provider: PlacementMachineReference["provider"]; machineId: string; receipt?: HerdrRequestReceipt; initialGit?: HerdrRemoteGitStatus; finalGit?: HerdrRemoteGitStatus };
 	/** Effective thinking level used by this foreground child, when known. */
 	thinking?: string;
 	requestedModel?: string;
@@ -1742,6 +1756,7 @@ export interface NestedChildScope {
 }
 
 export interface AsyncStartedEvent {
+	herdrTab?: HerdrTab;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
 	id?: string;
 	asyncDir?: string;
@@ -1797,6 +1812,18 @@ export type AgentRunnerConfig =
 
 export type ExternalCliCapabilityNarrowing = Partial<Record<"steer" | "resume" | "structuredOutput" | "toolEvents" | "supervisor" | "forkContext" | "extensionBindings", false>>;
 
+export interface HerdrRequestReceipt {
+	parentSessionId: string;
+	runId: string;
+	nativeSessionId: string;
+	requestId: string;
+	state: "submitted" | "accepted" | "waiting" | "settled" | "refused" | "aborted" | "failed" | "unknown";
+	supervisorRequestId?: string;
+	/** Diagnostic category only. Provider, prompt and reply bodies stay out of the receipt. */
+	reason?: string;
+	acceptanceObserved: boolean;
+}
+
 export interface HerdrRemoteGitStatus {
 	head?: string;
 	branch?: string;
@@ -1837,6 +1864,10 @@ export interface HerdrLocalMachineReference {
 	provider: "herdr";
 	id: "local";
 	socket: string;
+	/** Private launch proof captured in the parent, including for a detached runner. */
+	windowsParent?: { marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null };
+	/** Parallel writer: the bridge must observe the reserved branch at this base before receiving a prompt. */
+	taskCheckout?: { branch: string; baseCommit: string; grant?: { writerId: string; checkoutId: string; spec: string; task: string } };
 	session?: string;
 	cwd: string;
 }
@@ -1975,6 +2006,10 @@ export interface ExternalProcessStatus {
 }
 
 export interface AsyncStatus {
+	herdrTab?: HerdrTab;
+	/** Private Windows launch bindings. Public Tab handles are not an ownership proof. */
+	herdrParentSessionId?: string;
+	herdrBridgeRunId?: string;
 	/** Exact reference returned by successful current workflow receipt publication. */
 	workflowReceiptPath?: string;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
@@ -2075,6 +2110,8 @@ export interface AsyncStatus {
 		provider?: ManagedWorktreeProvider;
 		/** Display-only naming evidence copied at launch; handoff remains authoritative. */
 		naming?: WorktreeNaming;
+		/** Display-only native Tab reservation. Unlike runId, this does not prove dispatch. */
+		herdrLaunchRunId?: string;
 		/** Child run identity for workflow capacity reconciliation. */
 		runId?: string;
 		/** True only when this workflow child owns a detached async runner. */
@@ -2165,6 +2202,9 @@ export type AsyncJobStep = Omit<NonNullable<AsyncStatus["steps"]>[number], "time
 };
 
 export interface AsyncJobState {
+	herdrTab?: HerdrTab;
+	/** A checkout coordinator has Tab ownership rules but no pane of its own. */
+	herdrWorkflow?: true;
 	asyncId: string;
 	asyncDir: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2461,6 +2501,8 @@ export interface SubagentState {
 	asyncJobs: Map<string, AsyncJobState>;
 	/** Current-session active and recent async runs for the native fleet inspector. */
 	fleetJobs?: Map<string, AsyncJobState>;
+	/** Terminal observations for status only, never Fleet actions or live job tracking. */
+	recoveredTabRuns?: Map<string, { parentId: string; ownerId: string; jobs: readonly AsyncJobState[] }>;
 	/** Suppress dynamic status widgets while the fleet overlay owns the viewport. */
 	fleetInspectorOpen?: boolean;
 	/** Temporarily suppress dynamic widgets while Pi compacts the session. */
@@ -2548,7 +2590,10 @@ export const SUBAGENT_PROCESS_TERMINAL_EVENT = "subagent:process-terminal";
 export const SUBAGENT_FOREGROUND_COMPLETE_EVENT = "subagent:foreground-complete";
 /** Generic lifecycle for a foreground child, so hosts can track runs that never emit `subagent:async-*`. Payload has no prompt text. */
 export const TASK_SUBAGENT_LIFECYCLE_EVENT = "task:subagent:lifecycle";
+/** Display/deduplication only; never sufficient authority to prompt or close a pane. */
+export type HerdrTab = { state: "launching" } | { state: "attached"; workspaceId: string; tabId: string; paneId: string; terminalId: string };
 export interface SubagentLifecycleEvent {
+	herdrTab?: HerdrTab;
 	id: string;
 	status: "started" | "completed" | "failed" | "aborted";
 	agent: string;
@@ -2587,6 +2632,7 @@ export interface SubagentChildStatusEvent {
 
 /** Live controls for one in-process foreground child session. */
 export interface ForegroundChildSessionControls {
+	herdrTab?: HerdrTab;
 	steer: (text: string) => Promise<void>;
 	followUp: (text: string) => Promise<void>;
 	/** Abort the live child and report the run as stopped with `reason`. */
@@ -3027,7 +3073,7 @@ export const POLL_INTERVAL_MS = 250;
 export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
 export const MAX_WIDGET_JOBS = 4;
 export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
-export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
+export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "worktree.integrate", "worktree.release", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
 
 export const DEFAULT_FORK_PREAMBLE =
 	"You are a delegated subagent running from a fork of the parent session. " +

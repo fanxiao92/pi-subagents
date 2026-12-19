@@ -13,6 +13,12 @@ function localSockets(): PlacementSockets {
 	};
 }
 
+// Only verified local Herdr placements use this transport, never Rex or Herdr Core.
+const noShell = (): never => { throw new Error("Windows placement cannot run POSIX shell commands."); };
+export const windowsHerdrAccess: PlacementMachineAccess = {
+	windowsLocal: true, openSockets: localSockets, shellCommand: noShell, run: noShell, runAsync: noShell,
+};
+
 /**
  * Machine access for the parent's own machine: the same quoted `sh -c` scripts the SSH access sends, run directly through /bin/sh.
  * They keep this process's PATH instead of the fixed remote one, which lacks coreutils on hosts such as NixOS.

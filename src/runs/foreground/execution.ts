@@ -106,6 +106,7 @@ import {
 	type ChildWatchdogStatusEvent,
 } from "../../watchdog/child-status.ts";
 import { buildInProcessChildLaunch, createReportedChildSessionInput } from "../shared/child-launch.ts";
+import { windowsReceiptError } from "../shared/herdr-pi-protocol.ts";
 import { childSessionFactory, childSessionHasQueuedMessages, projectChildSessionEventForJson, type ChildSession, type ChildSessionEvent } from "../shared/child-session.ts";
 import { reconcileAttemptUsage } from "../shared/usage-reconciliation.ts";
 import { clearProviderRetry, observeProviderDiagnostics, snapshotProviderDiagnostics } from "../../shared/provider-diagnostics.ts";
@@ -1383,9 +1384,10 @@ async function runSingleAttempt(
 			const toolDiagnosticError = diagnostic ? formatChildToolDiagnostic(diagnostic, { host: "parent" }) : undefined;
 			toolAvailabilityError = toolDiagnosticError;
 			result.runtimeAcknowledgedExtensions = capture.runtimeAcknowledgedExtensions();
-			if (session?.machineEvidence) result.nativeMachine = { provider: session.machineEvidence.provider, machineId: session.machineEvidence.machineId, ...(session.machineEvidence.initial ? { initialGit: session.machineEvidence.initial } : {}), ...(session.machineEvidence.final ? { finalGit: session.machineEvidence.final } : {}) };
-			let closeError = result.error ?? toolDiagnosticError ?? assistantError;
+			if (session?.machineEvidence) result.nativeMachine = { provider: session.machineEvidence.provider, machineId: session.machineEvidence.machineId, ...(session.machineEvidence.receipt ? { receipt: session.machineEvidence.receipt } : {}), ...(session.machineEvidence.initial ? { initialGit: session.machineEvidence.initial } : {}), ...(session.machineEvidence.final ? { finalGit: session.machineEvidence.final } : {}) };
 			const promptErrorMessage = promptError === undefined ? undefined : promptError instanceof Error ? promptError.message : String(promptError);
+			const bridgeError = windowsReceiptError(result.nativeMachine?.receipt, promptErrorMessage);
+			let closeError = result.error ?? toolDiagnosticError ?? bridgeError ?? assistantError;
 			if (promptError !== undefined) childPromptFailed = true;
 			if (!closeError && promptErrorMessage !== undefined) {
 				closeError = promptErrorMessage;
@@ -1512,6 +1514,7 @@ async function runSingleAttempt(
 					abortChild();
 				}
 				options.onChildSession?.({
+					...(created.herdrTab ? { herdrTab: created.herdrTab } : {}),
 					steer: (text) => created.steer(text),
 					followUp: (text) => created.followUp(text),
 					stop: (reason) => {
@@ -1574,6 +1577,7 @@ async function runSingleAttempt(
 		&& !abortedBySignal
 		&& !result.timedOut
 		&& !result.stopped
+		&& !(result.nativeMachine?.receipt && result.error)
 		&& !toolAvailabilityError) {
 		result.exitCode = 1;
 		result.error = formatMidToolExitError({ toolName: progress.currentTool });
@@ -2017,6 +2021,8 @@ async function runSyncCompletionInner(
 		totalToolCount += attemptResult.progressSummary?.toolCount ?? 0;
 		totalDurationMs += attemptResult.progressSummary?.durationMs ?? 0;
 		if (attemptResult.exitCode === 0 && !attemptResult.error) break;
+		// The Windows Tab still owns its transcript, including after an uncertain submission.
+		if (options.machine && "windowsParent" in options.machine && options.machine.windowsParent) break;
 		const recovery = planAbortRecovery({
 			messages: attemptResult.messages ?? [],
 			error: attemptResult.error,

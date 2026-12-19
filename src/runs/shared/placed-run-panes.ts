@@ -46,14 +46,24 @@ function parseRecord(file: string): PlacedRunPaneRecord | undefined {
  * guarding "one Pi per transcript" refuses instead of seeing no panes; a journal that does not exist yet has none.
  */
 export function openPlacedRunPanes(match: PlacedRunPaneMatch, journalDir = placedRunJournalDir()): PlacedRunPaneRecord[] {
+	return recordedPlacedRunPanes(match, journalDir).filter(record => record.state !== "closed");
+}
+
+/** Logical receipts can outlive the pane. Never use this list as a set of controllable panes. */
+export function recordedPlacedRunPanes(match: PlacedRunPaneMatch, journalDir = placedRunJournalDir()): PlacedRunPaneRecord[] {
+	const sessionFile = match.sessionFile ? canonical(match.sessionFile) : undefined;
+	return placedRunRecords(journalDir).filter(record => (match.sourceRunId !== undefined && record.sourceRunId === match.sourceRunId)
+		|| (sessionFile !== undefined && record.sessionFile !== undefined && canonical(record.sessionFile) === sessionFile));
+}
+
+/** Release also checks other runs using this checkout. A recorded close is not proof of writer exit. */
+export function placedRunRecords(journalDir = placedRunJournalDir()): PlacedRunPaneRecord[] {
 	let names: string[];
 	try { names = fs.readdirSync(journalDir).filter((name) => name.endsWith(".json")); } catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw new Error(`Cannot read the placed-run journal ${journalDir}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
 	}
-	const sessionFile = match.sessionFile ? canonical(match.sessionFile) : undefined;
-	return names.map((name) => parseRecord(path.join(journalDir, name))).filter((record): record is PlacedRunPaneRecord => record !== undefined && record.state !== "closed"
-		&& ((match.sourceRunId !== undefined && record.sourceRunId === match.sourceRunId) || (sessionFile !== undefined && record.sessionFile !== undefined && canonical(record.sessionFile) === sessionFile)));
+	return names.map(name => parseRecord(path.join(journalDir, name))).filter(record => record !== undefined);
 }
 
 type Host = PlacementPaneHost<PlacementSockets>;
@@ -98,6 +108,11 @@ export async function paneConfirmedGone(host: Host, connection: PlacementSockets
 export async function closePlacedRunPanes(match: PlacedRunPaneMatch, deps: { journalDir?: string; hostFor?: (record: PlacedRunPaneRecord) => Promise<Host | undefined>; sshAccess?: PlacementMachineAccess; confirmGone?: typeof paneConfirmedGone } = {}): Promise<{ closed: number; failures: string[] }> {
 	const failures: string[] = []; let closed = 0;
 	for (const record of openPlacedRunPanes(match, deps.journalDir)) {
+		// Generic resume/dismiss cannot infer a Windows release from a missing or unreachable host.
+		if (record.machine.provider === "herdr" && "windowsParent" in record.machine) {
+			failures.push(`pane ${record.identity.paneId}: Windows interactive tabs require separate verified acceptance and release.`);
+			continue;
+		}
 		try {
 			const host = await (deps.hostFor ? deps.hostFor(record) : hostFor(record, deps.sshAccess ? { sshAccess: deps.sshAccess } : {}));
 			if (!host) throw new Error(`no pane host for machine provider '${record.machine.provider}'`);

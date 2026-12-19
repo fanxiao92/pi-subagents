@@ -25,6 +25,7 @@ const OPTION_SAMPLES: Record<string, unknown> = {
 	mission: false, missionUpdate: {}, missionStatus: "open", missionScope: "project", runMode: "single", runStatus: "running",
 	summary: "done", config: { name: "reviewer" }, globalConcurrencyLimit: 2, maxSubagentSpawnsPerRun: 3,
 	preflight: { version: 1, lanes: [] }, reuseFrom: "run-1", chatProgress: "off", baseRef: "main", lane: { version: 1, key: "lane-a" },
+	taskWorktrees: { spec: "s1", baseCommit: "a".repeat(40), keys: ["api", "ui"] },
 	context: "fresh", timeoutMs: 1000, checkpointBeforeDeadlineMs: 100, toolTimeoutMs: 100, toolBudget: { hard: 3 },
 	usageBudget: { tokens: { hard: 10 } }, agentScope: "user", machine: "box", artifacts: false, includeProgress: true,
 	share: false, sessionDir: "/tmp/sessions", control: { enabled: false }, outputMode: "file-only", skill: "review",
@@ -44,6 +45,13 @@ describe("subagent tool options", () => {
 		assert.deepEqual(flattenSubagentToolOptions(flat), flat);
 		assert.deepEqual(flattenSubagentToolOptions({ action: "status", view: "fleet", options: { view: "fleet", lines: 5 } }), { action: "status", view: "fleet", lines: 5 });
 		assert.throws(() => flattenSubagentToolOptions({ action: "status", view: "fleet", lines: 5, options: { view: "transcript", lines: 6 } }), { message: "subagent: 'view', 'lines' given both at the top level and in options with different values; give each once." });
+	});
+
+	it("requires a pinned base and never accepts caller-supplied checkout paths or run IDs", () => {
+		const plan = { spec: "s1", baseCommit: "a".repeat(40), keys: ["api", "ui"] };
+		for (const override of [{ baseCommit: "HEAD" }, { keys: [] }, { cwd: "other" }, { runId: "other" }]) {
+			assert.throws(() => flattenSubagentToolOptions({ options: { taskWorktrees: { ...plan, ...override } } }), /options\.taskWorktrees/);
+		}
 	});
 
 	it("takes requireLauncher only from options, so the tool schema the model sees does not change", () => {

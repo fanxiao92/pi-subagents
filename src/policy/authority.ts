@@ -34,6 +34,7 @@ export function resolveAuthorityDecision(input: {
 const MANAGEMENT_ACTION_AUTHORITY: Readonly<Record<string, AuthorityAction>> = {
 	"worktree.cleanup": "discardWorktree",
 	"worktree.discard": "discardWorktree",
+	"worktree.release": "discardWorktree",
 	"grant-spawn-budget": "spawnBudgetGrant",
 	stop: "stopRun",
 	"command.cancel": "stopRun",

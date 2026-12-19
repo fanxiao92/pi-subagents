@@ -453,6 +453,100 @@ describe("registerSubagentNotify", () => {
 		});
 	});
 
+	it("keeps each Windows Pi receipt with its own output and Git evidence in a grouped notice", async () => {
+		const clock = createFakeClock();
+		const { notifier, sent } = createBatchingPi(clock);
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const jobs = ["second", "first"].map(id => {
+			const receipt = { parentSessionId: "parent", runId: id, nativeSessionId: `child-${id}`, requestId: `1_${id}`, state: "settled", acceptanceObserved: true };
+			const nativeMachine = { provider: "herdr", machineId: "local", receipt, initialGit: { head: "a".repeat(40) }, finalGit: { head: "b".repeat(40), dirty: false } };
+			return completionResult({ id, state: "complete", summary: `verified ${id}`, results: [{ nativeMachine, success: true }] });
+		});
+		const deliveries = jobs.map(job => notifier.deliver(job));
+		clock.advance(150);
+		assert.deepEqual(await Promise.all(deliveries), [true, true]);
+		assert.equal(sent.length, 1);
+		const message = sent[0]!.message as { content: string; details: { runs: { nativeMachine?: unknown }[] } };
+		assert.deepEqual(message.details.runs.map(run => run.nativeMachine), jobs.map(job => job.results[0].nativeMachine));
+		assert.match(message.content, /verified second.*child-second.*1_second.*verified first.*child-first.*1_first/su);
+		assert.ok(message.content.includes(`${"a".repeat(40)} -> ${"b".repeat(40)}`));
+	});
+
+	it("rejects stale Windows parent, run and unsettled receipts before claiming a wake", async () => {
+		const { notifier, sent } = createPi("parent-file");
+		notifier.bindSession({ getSessionId: () => "current" });
+		const receipt = { parentSessionId: "current", runId: "run", nativeSessionId: "child", requestId: "2_ab12345678", state: "settled", acceptanceObserved: true };
+		const deliver = (changes: object) => notifier.deliver(completionResult({
+			id: "run", sessionId: "parent-file", results: [{ nativeMachine: { receipt: { ...receipt, ...changes } } }],
+		}));
+		for (const stale of [{ parentSessionId: "old" }, { runId: "other" }, { state: "accepted" }, { state: "unknown" }, { acceptanceObserved: false }]) {
+			assert.equal(await deliver(stale), false);
+		}
+		assert.equal(sent.length, 0);
+		assert.equal(await deliver({}), true);
+		assert.equal(sent.length, 1);
+	});
+
+	it("processes one Windows final result even if older attempts and completion observations arrive later", async () => {
+		const { notifier, sent, events } = createPi("parent-file");
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const result = (requestId: string) => completionResult({
+			id: "run", state: "complete", sessionId: "parent-file", summary: requestId,
+			results: [{ nativeMachine: { receipt: { parentSessionId: "parent", runId: "run", nativeSessionId: "child", requestId, state: "settled", acceptanceObserved: true } } }],
+		});
+		const final = result("2_1234567890");
+		assert.equal(await notifier.deliver(final), true);
+		assert.equal(await notifier.deliver(final), true);
+		assert.equal(await notifier.deliver({ ...final, id: undefined, runId: "run" }), true);
+		assert.equal(await notifier.deliver({ ...result("1_1234567890"), state: "failed", success: false }), true);
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, final);
+		assert.equal(sent.length, 1);
+		assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+		assert.match((sent[0]!.message as { content: string }).content, /2_1234567890/u);
+	});
+
+	it("does not let a stale Tab event claim the runner's wake, even before delivery or across a session rebind", async () => {
+		const clock = createFakeClock();
+		const { notifier, sent, events } = createBatchingPi(clock);
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const receipt = { parentSessionId: "parent", runId: "run", nativeSessionId: "child", requestId: "2_abbccd1234", state: "settled", acceptanceObserved: true };
+		const current = completionResult({ id: "run", summary: "final result", results: [{ nativeMachine: { receipt } }] });
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...current, summary: "old result", results: [{ nativeMachine: { receipt: { ...receipt, requestId: "1_0123456789" } } }] });
+		clock.advance(150);
+		assert.equal(sent.length, 0);
+		const pending = notifier.deliver(current);
+		notifier.bindSession({ getSessionId: () => "replacement" });
+		clock.advance(150);
+		assert.equal(await pending, false);
+		assert.equal(sent.length, 0);
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const retried = notifier.deliver(current);
+		clock.advance(150);
+		assert.equal(await retried, true);
+		assert.equal(sent.length, 1);
+		assert.match((sent[0]!.message as { content: string }).content, /final result/u);
+	});
+
+	it("does not wake for an uncorrelated event for a tracked Tab, but queues the runner's launch failure", async () => {
+		const events = createEventBus();
+		const sent: Array<{ content: string; options: unknown }> = [];
+		const notifier = registerSubagentNotify({
+			events, isHeld: () => false,
+			sendMessage(message, options) { sent.push({ content: String(message.content), options }); return false; },
+		}, {
+			currentSessionId: "session-a", completionOwnerId: COMPLETION_OWNER_ID,
+			asyncJobs: new Map([["tab", { herdrTab: { state: "launching" } }]]),
+		}, { batchConfig: { enabled: false }, sendRegistry: createCompletionSendRegistry() });
+		try {
+			events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, completionResult({ id: "tab", state: "complete" }));
+			assert.equal(sent.length, 0);
+			assert.equal(await notifier.deliver(completionResult({ id: "tab", state: "failed", success: false, exitCode: 1, summary: "Bridge unavailable" })), true);
+			assert.equal(sent.length, 1);
+			assert.match(sent[0]!.content, /failed:.*Bridge unavailable/su);
+			assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+		} finally { notifier.dispose(); }
+	});
+
 	it("attaches run ids and paths to subagent-notify details without the text previews", async () => {
 		const { notifier, sent } = createPi("session-a");
 		assert.equal(await notifier.deliver(completionResult({ id: "single-run", asyncDir: "/tmp/async/single-run", durationMs: 1200, summary: "Single done" })), true);
@@ -598,6 +692,27 @@ describe("registerSubagentNotify", () => {
 			},
 			options: { triggerTurn: true },
 		});
+	});
+
+	it("queues one detached Windows decision result for its original parent without steering a busy turn", () => {
+		const { events, sent, notifier } = createPi("parent-file");
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const receipt = { parentSessionId: "parent", runId: "task", nativeSessionId: "child", requestId: "1_ab12345678", supervisorRequestId: "sup_question", state: "settled", acceptanceObserved: true };
+		const result = {
+			id: "task:0", runId: "task", taskIndex: 0, source: "foreground", mode: "single", sessionId: "parent-file",
+			agent: "worker", success: true, summary: "Verified", results: [{ nativeMachine: { receipt } }],
+		};
+		for (const changed of [{ id: "other:0" }, { taskIndex: 1 }, { runId: "other" }, { id: "other:0", runId: "other" },
+			{ results: [{ nativeMachine: { receipt: { ...receipt, parentSessionId: "old" } } }] },
+			{ results: [{ nativeMachine: { receipt: { ...receipt, state: "waiting" } } }] }]) {
+			events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, { ...result, ...changed });
+		}
+		assert.equal(sent.length, 0);
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, result);
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, result);
+		assert.equal(sent.length, 1);
+		assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+		assert.match((sent[0]!.message as { content: string }).content, /Verified.*task.*child.*1_ab12345678.*settled/su);
 	});
 
 	it("does not deliver detached foreground completion to another active session", () => {

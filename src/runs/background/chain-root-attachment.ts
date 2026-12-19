@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { resultFilePath, resultPayloadPathForSessionRun } from "./result-files.ts";
-import type { AcceptanceLedger, ArtifactPaths, AsyncStatus, CostSummary, EffectsProjection, ExecutionProjection, Usage } from "../../shared/types.ts";
+import type { AcceptanceLedger, ArtifactPaths, AsyncStatus, CostSummary, EffectsProjection, ExecutionProjection, SingleResult, Usage } from "../../shared/types.ts";
 import { SUBAGENT_STOPPED_MESSAGE, SUBAGENT_TIMED_OUT_MESSAGE, readStatus } from "../../shared/utils.ts";
 
 export interface ImportedAsyncRoot {
@@ -22,6 +22,7 @@ export interface ImportedAsyncRootResult {
 	exitCode: number;
 	error?: string;
 	sessionFile?: string;
+	nativeMachine?: SingleResult["nativeMachine"];
 	intercomTarget?: string;
 	model?: string;
 	requestedModel?: string;
@@ -63,6 +64,7 @@ interface AsyncResultFile {
 		execution?: ExecutionProjection;
 		effects?: EffectsProjection;
 		sessionFile?: string;
+		nativeMachine?: SingleResult["nativeMachine"];
 		intercomTarget?: string;
 		model?: string;
 		requestedModel?: string;
@@ -188,6 +190,12 @@ function buildImportedResult(root: ImportedAsyncRoot, status: AsyncStatus | null
 	const step = selectedStatusStep(status, root.index);
 	const state = resultState(result, child);
 	const agent = child?.agent ?? step?.agent ?? status?.steps?.[root.index]?.agent ?? "subagent";
+	const receipt = child?.nativeMachine?.receipt;
+	if (receipt && (receipt.runId !== root.runId || (state === "complete" && (receipt.state !== "settled" || receipt.acceptanceObserved !== true)))) {
+		// Without importedPublication the workflow cannot consume another writer's payload.
+		const error = "Native Pi receipt identity or settlement mismatch. Inspect the existing run; do not redispatch.";
+		return { agent: step?.agent ?? "subagent", success: false, exitCode: 1, error, output: error };
+	}
 	const output = child?.output ?? result.summary ?? "";
 	const timedOut = child?.timedOut === true || step?.timedOut === true || result.timedOut === true || status?.timedOut === true;
 	const stopped = child?.stopped === true || step?.stopped === true || result.stopped === true || status?.stopped === true || state === "stopped";
@@ -210,6 +218,7 @@ function buildImportedResult(root: ImportedAsyncRoot, status: AsyncStatus | null
 		...(stopped ? { stopped: true } : {}),
 		...(child?.sessionName ?? step?.sessionName ? { sessionName: child?.sessionName ?? step?.sessionName } : {}),
 		...(child?.sessionFile ?? step?.sessionFile ?? status?.sessionFile ? { sessionFile: child?.sessionFile ?? step?.sessionFile ?? status?.sessionFile } : {}),
+		...(child?.nativeMachine?.receipt ? { nativeMachine: child.nativeMachine } : {}),
 		...(child?.intercomTarget ? { intercomTarget: child.intercomTarget } : {}),
 		...(child?.model ?? step?.model ? { model: child?.model ?? step?.model } : {}),
 		...(child?.requestedModel ?? step?.requestedModel ? { requestedModel: child?.requestedModel ?? step?.requestedModel } : {}),

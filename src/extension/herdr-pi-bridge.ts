@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { Type } from "typebox";
+import { readWindowsRecord, verifyWindowsBridge, windowsBridgePath, windowsBridgeProof, windowsBridgeSecret, windowsHerdrMarker } from "../runs/shared/windows-herdr.ts";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import packageJson from "../../package.json" with { type: "json" };
@@ -17,7 +19,7 @@ import { resolveExistingReadPaths } from "../shared/settings.ts";
 import { MODEL_ONLY_TOOL } from "../shared/extension-context.ts";
 import { captureWatchdogDiffBaseline, createWatchdogDiffTool, WATCHDOG_DIFF_TOOL_NAME } from "../watchdog/diff-tool.ts";
 
-interface PendingRequest { operation: "prompt" | "steer" | "follow-up" | "abort" | "supervisor-reply"; text?: string; supervisorId?: string; error?: string }
+interface PendingRequest { turnId?: string; operation: "prompt" | "steer" | "follow-up" | "abort" | "supervisor-reply"; text?: string; supervisorId?: string; error?: string }
 interface BridgeContext {
 	isIdle(): boolean;
 	hasPendingMessages(): boolean;
@@ -92,7 +94,9 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	const runId = validateHerdrPiRunId(process.env[HERDR_PI_RUN_ENV]);
 	const runDir = process.env[HERDR_PI_RUNTIME_DIR_ENV];
 	if (!runDir || !path.isAbsolute(runDir) || fs.lstatSync(runDir).isSymbolicLink()) throw new Error("Herdr bridge runtime directory was not authoritatively provisioned.");
-	const socketPath = path.join(runDir, "bridge.sock");
+	const windows = process.platform === "win32";
+	const socketPath = windows ? windowsBridgePath(runDir, runId) : path.join(runDir, "bridge.sock");
+	const secret = windows ? windowsBridgeSecret(runDir, runId) : undefined;
 	const manifestPath = path.join(runDir, "manifest.json");
 	// An in-process SDK session (createAgentSession without a resourceLoader) runs this factory again in the same child and may
 	// start its own session, so the factory touches no files: the first session to start claims the runtime directory for the process.
@@ -107,7 +111,7 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	let resolvedContextPolicy: { agent: string; inheritProjectContext: boolean; inheritGlobalContext: boolean; inheritSkills: boolean } | undefined;
 	let configured = false;
 	const pending = new Map<string, PendingRequest>();
-	const supervisor = new Map<string, { reason: "need_decision" | "interview_request" | "progress_update"; resolve(answer: string): void; reject(error: Error): void }>();
+	const supervisor = new Map<string, { turnId?: string; reason: "need_decision" | "interview_request" | "progress_update"; resolve(answer: string): void; reject(error: Error): void }>();
 	let evidenceCursor = 0; let journalBytes = 0; const journal: HerdrPiFrame[] = [];
 	const send = (frame: { type: string; [key: string]: unknown }) => {
 		// Checked before journaling: the journal replays on every reconnect, where an unencodable record would end this Pi.
@@ -124,12 +128,30 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		label: "Contact supervisor",
 		description: "Contact the parent/supervisor session for a blocking decision, structured interview, or progress update.",
 		parameters: Type.Object({ reason: Type.Union([Type.Literal("need_decision"), Type.Literal("interview_request"), Type.Literal("progress_update")]), message: Type.Optional(Type.String({ maxLength: 65_536 })), interview: Type.Optional(Type.Unknown()) }, { additionalProperties: false }),
-		execute: async (_toolCallId, input: { reason: "need_decision" | "interview_request" | "progress_update"; message?: string; interview?: unknown }) => {
+		execute: async (toolCallId, input: { reason: "need_decision" | "interview_request" | "progress_update"; message?: string; interview?: unknown }, signal) => {
 			if (input.reason !== "interview_request" && !input.message?.trim()) throw new Error("message is required for supervisor decisions and progress updates.");
-			const id = `sup_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-			send({ type: "supervisor-request", requestId: id, reason: input.reason, message: input.message?.slice(0, 65_536) ?? "", ...(input.interview !== undefined ? { interview: input.interview } : {}), expectsReply: input.reason !== "progress_update", nativeSessionId });
-			if (input.reason === "progress_update") { await new Promise<string>((resolve, reject) => supervisor.set(id, { reason: input.reason, resolve, reject })); return { content: [{ type: "text", text: "Supervisor progress update queued." }], details: { delivered: true, requestId: id, reason: input.reason } }; }
-			const reason = input.reason; const answer = await new Promise<string>((resolve, reject) => supervisor.set(id, { reason, resolve, reject })); const details: Record<string, unknown> = { requestId: id, reason }; if (reason === "interview_request") try { details.structuredReply = JSON.parse(answer.replace(/^```(?:json)?\s*|\s*```$/giu, "")); } catch { details.structuredReplyParseError = "Supervisor interview reply was not valid JSON."; }
+			if (windows && (!activeRequestId || !context || sessionId(context) !== nativeSessionId)) throw new Error("No active delegated request for this Pi session.");
+			const id = `sup_${randomBytes(16).toString("hex")}`;
+			const reason = input.reason;
+			// Escape must unblock the tool itself before Pi can emit its aborted settlement.
+			const cancel = () => supervisor.get(id)?.reject(new Error("Supervisor request cancelled."));
+			let answer: string;
+			try {
+				signal?.throwIfAborted();
+				answer = await new Promise<string>((resolve, reject) => {
+					supervisor.set(id, { reason, turnId: activeRequestId, resolve, reject });
+					signal?.addEventListener("abort", cancel, { once: true });
+					send({ type: "supervisor-request", requestId: id, ...(windows ? { turnId: activeRequestId, toolCallId } : {}), reason,
+						message: input.message?.slice(0, 65_536) ?? "", ...(input.interview !== undefined ? { interview: input.interview } : {}),
+						expectsReply: reason !== "progress_update", nativeSessionId });
+				});
+			} finally {
+				signal?.removeEventListener("abort", cancel);
+				supervisor.delete(id);
+			}
+			if (reason === "progress_update") return { content: [{ type: "text", text: "Supervisor progress update queued." }], details: { delivered: true, requestId: id, reason } };
+			const details: Record<string, unknown> = { requestId: id, reason };
+			if (reason === "interview_request") try { details.structuredReply = JSON.parse(answer.replace(/^```(?:json)?\s*|\s*```$/giu, "")); } catch { details.structuredReplyParseError = "Supervisor interview reply was not valid JSON."; }
 			return { content: [{ type: "text", text: `**Reply from supervisor:**\n${answer}` }], details };
 		},
 	});
@@ -139,6 +161,7 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		if (!request) throw new Error(`Unknown or already consumed bridge request '${requestId}'.`);
 		pending.delete(requestId);
 		if (sessionId(ctx) !== nativeSessionId) throw new Error("Native Pi session identity changed.");
+		if (windows && request.operation !== "prompt" && (!activeRequestId || request.turnId !== activeRequestId)) throw new Error("The delegated Windows Pi turn is no longer active.");
 		send({ type: "accepted", requestId, operation: request.operation, nativeSessionId });
 		const api = pi as { sendUserMessage(text: string, options?: { deliverAs?: "steer" | "followUp" }): void };
 		if (request.operation === "prompt") { activeRequestId = requestId; finalAssistant = undefined; api.sendUserMessage(request.text ?? ""); }
@@ -162,11 +185,30 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		if (typeof options?.appendSystemPrompt === "string") options.appendSystemPrompt = "";
 		return resolvedSystemPrompt && resolvedContextPolicy ? { systemPrompt: `${rewriteSubagentPrompt(typeof event.systemPrompt === "string" ? event.systemPrompt : "", { inheritProjectContext: resolvedContextPolicy.inheritProjectContext, inheritGlobalContext: resolvedContextPolicy.inheritGlobalContext, inheritSkills: resolvedContextPolicy.inheritSkills })}\n\n<active_agent name=${JSON.stringify(resolvedContextPolicy.agent)}/>\n\n${resolvedSystemPrompt}` } : undefined;
 	});
-	on("session_start", (_event, ctx) => {
+	on("session_start", async (_event, ctx) => {
 		if (claims.has(runDir)) return;
 		context = ctx; nativeSessionId = sessionId(ctx);
 		if (!nativeSessionId) throw new Error("Pane-native Pi bridge requires a persisted native session identity.");
 		claims.add(runDir); claimed = true;
+		if (windows) {
+			const launch = readWindowsRecord(runDir, "launch.json");
+			if (launch.runId !== runId || !launch.sourceRunId || !launch.parentSessionId || launch.parentSessionId === nativeSessionId
+				|| launch.workspaceId !== process.env.HERDR_WORKSPACE_ID || launch.tabId !== process.env.HERDR_TAB_ID || launch.paneId !== process.env.HERDR_PANE_ID
+				|| typeof launch.socket !== "string" || launch.socket !== process.env.HERDR_SOCKET_PATH || launch.marker !== windowsHerdrMarker(launch.socket)) {
+				throw new Error("Windows Pi launch does not belong to this Herdr Tab.");
+			}
+			// Never unlink a peer's pipe or publish before the DACL is installed.
+			await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socketPath, resolve));
+			try {
+				await verifyWindowsBridge(runId, socketPath, process.pid, true);
+				const piVersion = (await import("@earendil-works/pi-coding-agent")).VERSION;
+				const temp = `${manifestPath}.${process.pid}`;
+				fs.writeFileSync(temp, JSON.stringify({ protocol: HERDR_PI_PROTOCOL, packageVersion: packageJson.version, windowsBridge: 1, piVersion, runId, socketPath, nativeSessionId, pid: process.pid }), { flag: "wx" });
+				fs.linkSync(temp, manifestPath);
+				fs.unlinkSync(temp);
+			} catch { server.close(); throw new Error("Cannot publish a private Windows Pi bridge."); }
+			return;
+		}
 		fs.chmodSync(runDir, 0o700);
 		for (const candidate of [socketPath, manifestPath]) {
 			try { const stat = fs.lstatSync(candidate); if (stat.isSymbolicLink()) throw new Error(`Refusing symlink at '${candidate}'.`); fs.rmSync(candidate, { force: true }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -174,6 +216,10 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		server.listen(socketPath, () => { fs.chmodSync(socketPath, 0o600); });
 		fs.writeFileSync(manifestPath, JSON.stringify({ protocol: HERDR_PI_PROTOCOL, packageVersion: packageJson.version, runId, socketPath, nativeSessionId, pid: process.pid }), { mode: 0o600, flag: "wx" });
 		sendReady(ctx);
+	});
+	if (windows) on("turn_start", () => {
+		finalAssistant = undefined;
+		if (activeRequestId) send({ type: "event", requestId: activeRequestId, event: { type: "turn_start" }, nativeSessionId });
 	});
 	on("message_end", (event) => {
 		const message = boundedMessage(event.message as AgentMessage);
@@ -184,13 +230,24 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	// The result itself arrives as the toolResult message_end, so the end event carries no result.
 	on("tool_execution_start", (event) => send({ type: "event", requestId: activeRequestId, event: { type: "tool_execution_start", toolCallId: event.toolCallId, toolName: event.toolName, args: boundedToolArgs(event.args) }, nativeSessionId }));
 	on("tool_execution_end", (event) => send({ type: "event", requestId: activeRequestId, event: { type: "tool_execution_end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError }, nativeSessionId }));
-	on("agent_settled", (_event, ctx) => { const requestId = activeRequestId; send({ type: "settled", requestId, nativeSessionId, idle: ctx.isIdle(), pending: ctx.hasPendingMessages(), finalAssistant, finalGit: gitEvidence(process.cwd()) }); if (ctx.isIdle() && !ctx.hasPendingMessages()) activeRequestId = undefined; });
-	on("session_shutdown", () => { if (!claimed) return; claimed = false; claims.delete(runDir); server.close(); client?.destroy(); try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} });
+	on("agent_settled", (event, ctx) => {
+		const idle = ctx.isIdle(), pending = ctx.hasPendingMessages();
+		send({ type: "settled", requestId: activeRequestId, nativeSessionId, idle, pending, aborted: event.aborted, finalAssistant, finalGit: gitEvidence(process.cwd()) });
+		if (idle && !pending) activeRequestId = undefined;
+	});
+	on("session_shutdown", () => { if (!claimed) return; claimed = false; claims.delete(runDir); server.close(); client?.destroy(); if (windows) return; try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} });
 
 	const server = net.createServer((socket) => {
 		if (client && !client.destroyed) { socket.destroy(); return; }
-		client = socket; const decoder = new HerdrPiFrameDecoder(); let total = 0;
-		for (const record of journal) socket.write(encodeHerdrPiFrame(record));
+		const decoder = new HerdrPiFrameDecoder(); let total = 0;
+		let exchange: ReturnType<typeof windowsBridgeProof> | undefined;
+		const attach = () => {
+			if (client && !client.destroyed) throw new Error("Bridge already attached.");
+			client = socket;
+			// Reconnect must inspect a fresh ready snapshot after the replay, not a prior handshake.
+			for (const record of journal) if (!windows || record.type !== "ready") socket.write(encodeHerdrPiFrame(record));
+			if (context && nativeSessionId) sendReady(context);
+		};
 		socket.on("data", (chunk: Buffer) => {
 			total += chunk.byteLength; if (total > HERDR_PI_MAX_FRAME_BYTES * 32) { socket.destroy(new Error("Bridge byte budget exceeded.")); return; }
 			// The configure request a failure answers: its message then reaches the parent instead of a lost connection.
@@ -198,7 +255,38 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 			try {
 				for (const frame of decoder.push(chunk)) {
 					if (frame.runId !== runId) throw new Error("Bridge run identity mismatch.");
-					if (frame.type === "supervisor-delivered" && typeof frame.requestId === "string") { const entry = supervisor.get(frame.requestId); if (!entry || entry.reason !== "progress_update") throw new Error("Unknown supervisor delivery acknowledgement."); supervisor.delete(frame.requestId); entry.resolve("delivered"); continue; }
+					if (client !== socket) {
+						if (secret && !exchange && frame.type === "challenge") {
+							const nonce = randomBytes(32).toString("hex");
+							exchange = windowsBridgeProof(secret, runId, frame.nonce, nonce);
+							socket.write(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId, type: "challenge-reply", nonce, proof: exchange.proof("child") }));
+							continue;
+						}
+						if (frame.type !== "authenticate" || !exchange?.matches("parent", frame.proof)) { socket.destroy(); return; }
+						exchange = undefined;
+						attach();
+						continue;
+					}
+					if (frame.type === "supervisor-delivered" && typeof frame.requestId === "string") {
+						const entry = supervisor.get(frame.requestId);
+						if (!entry) continue;
+						if (entry.reason === "progress_update") {
+							supervisor.delete(frame.requestId);
+							entry.resolve("delivered");
+							continue;
+						}
+						if (!windows || !context || sessionId(context) !== nativeSessionId || !activeRequestId || frame.turnId !== activeRequestId
+							|| entry.turnId !== activeRequestId || typeof frame.expiresAt !== "number" || Date.now() > frame.expiresAt
+							|| typeof frame.message !== "string" || (frame.error !== undefined && typeof frame.error !== "string")) continue;
+						supervisor.delete(frame.requestId);
+						send({ type: "supervisor-answered", requestId: frame.requestId, turnId: activeRequestId, nativeSessionId });
+						if (frame.refused === true || frame.error !== undefined) {
+							// A refusal is terminal, not an ordinary answer the model may reinterpret.
+							context.abort();
+							entry.reject(new Error(frame.error ?? "Supervisor refused this request."));
+						} else entry.resolve(frame.message);
+						continue;
+					}
 					if (frame.type === "configure") {
 						if (configured || typeof frame.requestId !== "string" || !frame.resources || typeof frame.resources !== "object") throw new Error("Invalid or duplicate bridge configuration.");
 						configuring = frame.requestId;
@@ -221,13 +309,15 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 					if (frame.type !== "prepare" || typeof frame.requestId !== "string" || pending.has(frame.requestId) || !configured) throw new Error("Invalid, duplicate, or unconfigured bridge request.");
 					const operation = frame.operation;
 					if (!(["prompt", "steer", "follow-up", "abort", "supervisor-reply"] as unknown[]).includes(operation)) throw new Error("Unsupported bridge operation.");
+					if (windows && operation === "supervisor-reply") throw new Error("A Windows supervisor reply must identify its delegated turn.");
 					const text = frame.text; if (text !== undefined && (typeof text !== "string" || Buffer.byteLength(text) > 256 * 1024)) throw new Error("Bridge request text is invalid or too large.");
 					const error = frame.error; if (error !== undefined && (operation !== "supervisor-reply" || typeof error !== "string" || Buffer.byteLength(error) > 256 * 1024)) throw new Error("Bridge supervisor error is invalid or too large.");
-					pending.set(frame.requestId, { operation: operation as PendingRequest["operation"], ...(text !== undefined ? { text } : {}), ...(typeof frame.supervisorId === "string" ? { supervisorId: frame.supervisorId } : {}), ...(error !== undefined ? { error } : {}) });
+					pending.set(frame.requestId, { operation: operation as PendingRequest["operation"], ...(typeof frame.turnId === "string" ? { turnId: frame.turnId } : {}), ...(text !== undefined ? { text } : {}), ...(typeof frame.supervisorId === "string" ? { supervisorId: frame.supervisorId } : {}), ...(error !== undefined ? { error } : {}) });
 					send({ type: "prepared", requestId: frame.requestId, nativeSessionId });
 				}
 			} catch (error) {
-				context?.ui?.notify(`pi-subagents bridge: ${(error as Error).message}`, "error");
+				if (windows && client !== socket) { socket.destroy(); return; }
+				context?.ui?.notify(windows ? "Windows Pi bridge rejected the request. Check the private run record." : `pi-subagents bridge: ${(error as Error).message}`, "error");
 				// end() flushes the frame before the socket closes; it is not journaled, so a reconnect does not replay it.
 				if (configuring !== undefined) socket.end(encodeHerdrPiFrame({ protocol: HERDR_PI_PROTOCOL, runId, type: "configure-failed", requestId: configuring, message: (error as Error).message.slice(0, 4096) }));
 				else socket.destroy(error as Error);
@@ -236,6 +326,6 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		// Without a listener, a protocol error or peer reset is an uncaught exception that ends the child Pi.
 		socket.on("error", () => {});
 		socket.on("close", () => { if (client === socket) client = undefined; });
-		if (context && nativeSessionId) sendReady(context);
+		if (!windows) attach();
 	});
 }

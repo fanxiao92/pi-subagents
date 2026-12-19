@@ -701,6 +701,7 @@ interface SingleStepContext {
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
 	onAttemptStart?: (attempt: { model?: string; thinking?: string; contextLimit?: number }) => void;
 	onChildEvent?: (event: ChildEvent) => void;
+	onHerdrTab?: (tab: NonNullable<AsyncStatus["herdrTab"]>, bridgeRunId?: string) => void;
 	onExternalProcess?: (process: ExternalProcessStatus) => void;
 	prepareExternalActivity?: (cwd: string, signal: AbortSignal) => Promise<void>;
 	onExternalStreamActivity?: () => void;
@@ -1218,6 +1219,7 @@ export async function runSingleStepInner(
 			timeoutMessage: ctx.timeoutMessage,
 			stopMessage: ctx.stopMessage,
 			onChildEvent: ctx.onChildEvent,
+			onHerdrTab: ctx.onHerdrTab,
 			onContextWindow: (contextLimit) => ctx.onAttemptStart?.({ ...attemptModel, contextLimit }),
 			transcriptWriter,
 			toolTimeoutMs: ctx.toolTimeoutMs,
@@ -1355,6 +1357,7 @@ export async function runSingleStepInner(
 		finalResult = { ...run, exitCode: effectiveExitCode, model: candidate ?? run.model, error, structuredOutput, structuredOutputFailed: structuredError ? true : undefined, runtimeAcknowledgedExtensions, ...(step.agentContract ? { agentContract: step.agentContract } : {}), ...(fileMutationEffect || settlementDiagnostic ? { effects: { ...(fileMutationEffect ? { fileMutation: fileMutationEffect } : {}), ...(settlementDiagnostic ? { settlementDiagnostic } : {}) } } : {}) } as RunChildSessionResult;
 		if (run.stopped || run.timedOut || ctx.timeoutSignal?.aborted || ctx.stopSignal?.aborted || ctx.skipAcceptance?.()) break singleLaunch;
 		if (effectiveExitCode === 0 && !error) break singleLaunch;
+		if (step.machine && "windowsParent" in step.machine && step.machine.windowsParent) break singleLaunch;
 		const recovery = planAbortRecovery({
 			messages: run.messages,
 			error,
@@ -2054,7 +2057,9 @@ export async function runSubagent(
 		stepCount: Math.max(initialStatusSteps.length, 1),
 	});
 
+	const singleMachine = flatSteps.length === 1 ? flatSteps[0]?.machine : undefined;
 	const statusPayload: RunnerStatusPayload = omitUndefinedProperties({
+		...(singleMachine && "windowsParent" in singleMachine && singleMachine.windowsParent ? { herdrTab: { state: "launching" as const }, herdrParentSessionId: singleMachine.windowsParent.sessionId } : {}),
 		lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
 		runId: id,
 		...(config.toolCallId ? { toolCallId: config.toolCallId } : {}),
@@ -4688,6 +4693,12 @@ export async function runSubagent(
 				toolTimeoutMs: seqStep.toolTimeoutMs ?? config.toolTimeoutMs,
 				onAttemptStart: (attempt) => updateStepModel(flatIndex, attempt.model, attempt.thinking, attempt.contextLimit),
 				onChildEvent: (event) => updateStepFromChildEvent(flatIndex, event),
+				onHerdrTab: (tab, bridgeRunId) => {
+					statusPayload.herdrTab = tab;
+					setOptionalProperty(statusPayload, "herdrBridgeRunId", bridgeRunId);
+					statusPayload.lastUpdate = Date.now();
+					writeStatusPayload();
+				},
 				onExternalProcess: (process) => updateExternalProcess(flatIndex, process),
 				prepareExternalActivity: (externalCwd, signal) => prepareExternalActivity(flatIndex, externalCwd, signal),
 				onExternalStreamActivity: () => recordExternalStreamActivity(flatIndex),
@@ -4722,6 +4733,7 @@ export async function runSubagent(
 				success: !stopped && !childStopped && !timedOut && singleResult.interrupted !== true && singleResult.exitCode === 0 && singleResult.execution?.status !== "partial",
 				exitCode: stopped || childStopped ? 1 : timedOut ? 1 : singleResult.interrupted === true ? 0 : singleResult.exitCode,
 				sessionFile: singleResult.sessionFile,
+				nativeMachine: singleResult.nativeMachine,
 				intercomTarget: singleResult.intercomTarget,
 				model: singleResult.model,
 				thinking: singleResult.thinking,
@@ -5087,6 +5099,7 @@ export async function runSubagent(
 				toolBudget: r.toolBudget,
 				toolBudgetBlocked: r.toolBudgetBlocked || undefined,
 				sessionFile: r.sessionFile,
+				nativeMachine: r.nativeMachine?.receipt ? r.nativeMachine : undefined,
 				intercomTarget: r.intercomTarget,
 				model: r.model,
 				thinking: r.thinking,
