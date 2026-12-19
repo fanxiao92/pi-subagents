@@ -8,7 +8,7 @@ import packageJson from "../../../package.json" with { type: "json" };
 import type { HerdrRemoteGitStatus, HerdrRequestReceipt, PlacementMachineReference } from "../../shared/types.ts";
 import { writePrivateAtomicJson } from "../../shared/atomic-json.ts";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "./child-session.ts";
-import type { ChildRuntimeConfig } from "./child-runtime-config.ts";
+import { SUBAGENT_RUNNER_PID_ENV, type ChildRuntimeConfig } from "./child-runtime-config.ts";
 import { herdrPaneHost, HerdrPlacedRunOwner, retainedWindowsTab } from "./herdr-pane-host.ts";
 import { encodeHerdrPiFrame, HERDR_PI_MAX_ACCEPTANCE_PROMPT_BYTES, HERDR_PI_MODE_ENV, HERDR_PI_PROTOCOL, HERDR_PI_RUN_ENV, HERDR_PI_RUNTIME_DIR_ENV, HerdrPiFrameDecoder, publicHerdrTab, validateHerdrPiRunId, type HerdrPiFrame } from "./herdr-pi-protocol.ts";
 import { discoverPlacedBridgeManifest, type PlacedBridgeManifest, type PlacedRunOwner } from "./placed-run-owner.ts";
@@ -16,12 +16,12 @@ import type { PlacementBridgeIdentity, PlacementPaneHost, PlacementReconnectChec
 import { RexPlacedRunOwner } from "./rex-pane-host.ts";
 import { ensureSupervisorChannelDir, extendedSupervisorDeadline } from "../../intercom/native-supervisor-channel.ts";
 import { editsLocalDisk } from "./rex-machine.ts";
-import { windowsBridgeProof, windowsBridgeSecret } from "./windows-herdr.ts";
+import { taskRecoveryDigest, windowsBridgeProof, windowsBridgeSecret } from "./windows-herdr.ts";
 import { HerdrTransportError } from "./herdr-connection.ts";
 import { PLACED_FORK_UNSUPPORTED, PLACED_RESTORE_UNSUPPORTED } from "./herdr-machine.ts";
 import { assertPlacedChildThinkingApplied } from "../../shared/child-strict-thinking.ts";
 
-export interface HerdrRunIdentity { parentSessionId?: string; sessionFile?: string; runId: string; machineId: string; target: string; session: string | null; workspaceId: string; tabId: string; paneId: string; terminalId: string; agentName: string; nativeSessionId: string; cwd: string; runtimeDir: string }
+export interface HerdrRunIdentity { writerPid?: number; runnerPid?: number | null; parentSessionId?: string; sessionFile?: string; runId: string; machineId: string; target: string; session: string | null; workspaceId: string; tabId: string; paneId: string; terminalId: string; agentName: string; nativeSessionId: string; cwd: string; runtimeDir: string }
 export interface HerdrRunSnapshot { connection: "connected" | "unknown" | "closed"; state: PlacementRunState; identity?: HerdrRunIdentity; revision: number }
 
 /** The pane half comes from the host; the bridge half (run, package, protocol, native session, evidence cursor) is host-neutral. */
@@ -263,6 +263,14 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 					operation.reject(new Error(`Windows Pi request ${frame.requestId}: ${outcome} (${reason}). Check the existing Tab and private run record; do not redispatch.`));
 					return;
 				}
+				const machine = this.owner.machine, git = frame.finalGit as HerdrRemoteGitStatus | undefined;
+				if (this.identity.writerPid && this.#receipt && machine.provider === "herdr" && !("target" in machine)
+					&& machine.taskCheckout?.grant && git?.dirty === false && git.head && git.branch === machine.taskCheckout.branch) {
+					try {
+						const digest = taskRecoveryDigest(this.identity, machine, this.#receipt, git);
+						writePrivateAtomicJson(path.join(this.identity.runtimeDir, "task-recovery.json"), { version: 1, digest });
+					} catch { /* Delivery stands. No matching private proof means no release. */ }
+				}
 			}
 			if (frame.finalAssistant && typeof frame.finalAssistant === "object") { const message = frame.finalAssistant as AgentMessage; if (!this.windowsLocal && !this.#messages.includes(message)) this.#messages.push(message); }
 			if (frame.finalGit && typeof frame.finalGit === "object") this.#finalGit = frame.finalGit as HerdrRemoteGitStatus;
@@ -475,6 +483,11 @@ async function startPlacedPiSession<C extends PlacementSockets>(launch: ChildSes
 		assertPlacedChildThinkingApplied({ model: launch.model, applied: configured.thinkingLevel });
 		if (windowsParent && (ready.sessionFile !== policy.sessionFile && policy.sessionFile !== undefined || manifest.nativeSessionId === windowsParent.sessionId)) throw new Error("Windows Pi child session mismatch.");
 		const identity: HerdrRunIdentity = { ...(windowsParent ? { parentSessionId: windowsParent.sessionId, sessionFile: typeof ready.sessionFile === "string" ? ready.sessionFile : undefined } : {}), runId, machineId: machine.id, target, session: owner.host.sessionOf(connection), workspaceId: owned.workspaceId, tabId: owned.tabId, paneId: owned.paneId, terminalId, agentName, nativeSessionId: manifest.nativeSessionId, cwd: machine.cwd, runtimeDir };
+		if (windowsParent && machine.provider === "herdr" && !("target" in machine) && machine.taskCheckout?.grant) {
+			// The bridge server PID was verified on the authenticated Windows pipe, not supplied by the caller.
+			identity.writerPid = manifest.pid;
+			identity.runnerPid = process.env[SUBAGENT_RUNNER_PID_ENV] === String(process.pid) ? process.pid : null;
+		}
 		owner.journal(identity, launch.runtime.runId, policy.sessionFile);
 		const session = new HerdrPiSession(owner, bridgeForward, bridge, (configured.tools as string[] | undefined), typeof ready.model === "string" ? ready.model : undefined, launch.runtime, ready.initialGit as HerdrRemoteGitStatus | undefined); session.localSessionFile = policy.sessionFile; reconnectSession = session; session.armReconnect(() => reconnectHerdrPiSession(session, launch)); return session;
 	} catch (error) {

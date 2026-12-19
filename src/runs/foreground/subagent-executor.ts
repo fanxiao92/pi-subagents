@@ -245,8 +245,8 @@ import { waitCall } from "../../shared/wait-call.ts";
 import { FILL_IN, toolCall } from "../../shared/tool-call.ts";
 import { RESUME_OPTION_KEYS, type ResumeOptionKey } from "../../shared/resume-options.ts";
 
-const MUTATING_MANAGEMENT_ACTIONS = new Set(["command.yield", "command.cancel", "create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
-const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["command.cancel", "delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
+const MUTATING_MANAGEMENT_ACTIONS = new Set(["command.yield", "command.cancel", "create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "worktree.integrate", "worktree.release", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
+const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["command.cancel", "delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "worktree.integrate", "worktree.release", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
 
 function resolveSteerDeliveryMode(mode: SubagentParamsLike["mode"]): SteerDeliveryMode | undefined {
 	return mode === "steer" || mode === "follow_up" || mode === "auto" ? mode : undefined;
@@ -355,6 +355,7 @@ export interface SubagentParamsLike {
 	mode?: SteerDeliveryMode | "plan" | "apply";
 	repo?: string;
 	planId?: string;
+	checkout?: import("../shared/task-integration.ts").TaskOperation;
 	/** Internal script carrier (slash, prompt-workflow, scheduled, RPC, named resources). The model-facing tool rejects it. */
 	workflowScript?: string;
 	globalConcurrencyLimit?: number;
@@ -5090,7 +5091,7 @@ function workflowChildResult(
 			return { key, runId: checkout.runId, ok: false, output: "", artifactPaths: [...artifactPaths], error: "Task checkout or receipt identity mismatch. Inspect the retained Tab and branch; do not redispatch." };
 		}
 		// Keep native evidence separate from model output, even if the workflow truncates it or a sibling fails.
-		checkout.evidence.push(`Checkout ${checkout.spec}/${checkout.task}: ${key} ${runId} ${receipt.nativeSessionId} ${checkout.branch}@${final.head}`);
+		checkout.evidence.push(`Checkout ${checkout.spec}/${checkout.task}: ${key} ${runId} ${receipt.nativeSessionId} ${checkout.branch}@${final.head} request=${receipt.requestId}`);
 	}
 	let resumability: WorkflowScriptChildResult["resumability"];
 	if (!runId || !resumeState) {
@@ -7409,6 +7410,28 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const reply = await deps.runSupervisorAction(omitUndefinedProperties({ action: "reply" as const, to, replyTo, message }));
 				return { ...reply, details: { mode: "management", results: [] } };
 			}
+			if (action === "worktree.integrate" || action === "worktree.release") {
+				try {
+					if (deps.allowMutatingManagementActions === false || !requestPiSessionId) throw new Error("Task worktree management requires the original parent session.");
+					if (paramsWithResolvedCwd.cwd !== undefined || paramsWithResolvedCwd.repo !== undefined || paramsWithResolvedCwd.handoffPath !== undefined
+						|| paramsWithResolvedCwd.planId !== undefined || paramsWithResolvedCwd.mode !== undefined) throw new Error("Task operations take a checkout, not a cwd or cleanup target.");
+					const checkout = paramsWithResolvedCwd.checkout && { ...paramsWithResolvedCwd.checkout };
+					if (checkout?.authorized !== true) throw new Error("Explicit authorization required for this task operation.");
+					if (action === "worktree.release") {
+						const decision = managementActionAuthority(action, undefined, deps.config.authorityPolicy)?.decision;
+						if (decision === "forbid") throw new Error("Authority policy forbids worktree release.");
+						if (decision !== "auto" && (!ctx.hasUI || !await ctx.ui.confirm("Release this task checkout?", `${checkout.spec}/${checkout.task} at ${checkout.commit} in ${checkout.integrationBranch}@${checkout.expectedHead}. Keep local branches and evidence.`))) throw new Error("Worktree release requires interactive confirmation.");
+					}
+					const { manageTaskWorktree } = await import("../shared/task-integration.ts");
+					const text = await manageTaskWorktree(action, checkout, {
+						cwd: ctx.cwd, parentSessionId: requestPiSessionId, signal, baseDir: deps.config.worktreeBaseDir, branchPrefix: deps.config.worktreeBranchPrefix,
+						currentParent: () => ({ id: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile() ?? null }),
+					});
+					return { content: [{ type: "text", text }], details: { mode: "management", results: [] } };
+				} catch (error) {
+					return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "management", results: [] } };
+				}
+			}
 			if (action === "worktree.cleanup") {
 				if (deps.allowMutatingManagementActions === false) {
 					return { content: [{ type: "text", text: "Action 'worktree.cleanup' is not available from child-safe subagent fanout mode." }], isError: true, details: { mode: "management", results: [] } };
@@ -8176,7 +8199,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			const placement = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile });
 			if (typeof placement === "string") return refuse(placement);
 			if (checkout && stableJsonDigest(placement) !== checkout.placementDigest) return refuse("Parent or task checkout changed after admission. No child launched.");
-			windowsHerdr = checkout ? { ...placement, taskCheckout: { branch: checkout.branch, baseCommit: checkout.baseCommit } } : placement;
+			windowsHerdr = checkout ? { ...placement, taskCheckout: { branch: checkout.branch, baseCommit: checkout.baseCommit, grant: checkout.grant } } : placement;
 		}
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
 		effectiveParams = canonicalParams.params!;
@@ -8822,6 +8845,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			: ` subagent_workflow takes a named workflow as name and a script file path as file. To run script text, pass it as ${toolCall("subagent_workflow", { script: FILL_IN })}, or write it in one \`\`\`js workflow block in the same reply and call ${toolCall("subagent_workflow")}.`;
 		let workflowLaunch: WorkflowLaunch | undefined;
 		const workflowResumeLaunch = workflowResumeLaunches.get(params);
+		if (publicParams.checkout !== undefined && publicParams.action !== "worktree.integrate" && publicParams.action !== "worktree.release") return errorResult("checkout is only valid for task integration or release.");
 		if (publicParams.taskWorktrees !== undefined) {
 			const tasks = workflow === "parallel" ? publicParams.args?.tasks : publicParams.tasks;
 			if (!Array.isArray(tasks) || tasks.length !== publicParams.taskWorktrees?.keys?.length || tasks.some(item => item?.cwd !== undefined)) {

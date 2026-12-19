@@ -690,24 +690,28 @@ export function taskHandoffPath(commonDir: string, spec: string, task: string): 
 	return manifestPath;
 }
 
+/** A different linked checkout can occupy the very same path, branch and SHA. */
+export function linkedCheckoutId(directory: string): string {
+	const marker = fs.lstatSync(path.join(directory, ".git"), { bigint: true });
+	if (!marker.isFile() || !marker.ino || marker.nlink !== 1n) throw new Error("Cannot prove linked worktree ownership");
+	return `${marker.dev}:${marker.ino}:${marker.birthtimeNs}`;
+}
+
 /** The handoff itself owns the grant. An interrupted parent is not evidence of writer exit. */
-export function claimTaskWorktree(commonDir: string, input: TaskWorktreeRequest, setup: WorktreeSetup, reused: boolean): () => void {
+export function claimTaskWorktree(commonDir: string, input: TaskWorktreeRequest, setup: WorktreeSetup, reused: boolean) {
 	const { runId, parentSessionId, spec, task, cwd } = input;
 	const manifestPath = taskHandoffPath(commonDir, spec, task);
 	const writerId = randomUUID();
-	withHandoffWriteLock(manifestPath, () => {
+	const checkoutId = withHandoffWriteLock(manifestPath, () => {
 		const manifest = readParallelHandoffManifest(manifestPath);
 		const tree = setup.worktrees[0]!;
-		// A different linked checkout can occupy the very same path, branch and SHA.
-		const marker = fs.lstatSync(path.join(tree.path, ".git"), { bigint: true });
-		if (!marker.isFile() || !marker.ino) throw new Error("Cannot prove linked worktree ownership");
-		const checkoutId = `${marker.dev}:${marker.ino}:${marker.birthtimeNs}`;
+		const checkoutId = linkedCheckoutId(tree.path);
 		if (!manifest && !reused) {
 			writeParallelHandoffGroupUnlocked({
 				manifestPath, runId, mode: "single", source: "foreground", cwd, stepIndex: 0, flatStartIndex: 0,
-				setup, diffs: [], results: [], taskWorktree: { spec, task, parentSessionId, checkoutId, writerId },
+				setup, diffs: [], results: [], taskWorktree: { spec, task, parentSessionId, checkoutId, writerId, baseRef: input.baseRef ?? "HEAD" },
 			});
-			return;
+			return checkoutId;
 		}
 		const group = manifest?.groups[0];
 		const owner = group?.taskWorktree;
@@ -722,19 +726,22 @@ export function claimTaskWorktree(commonDir: string, input: TaskWorktreeRequest,
 			|| recorded.path !== tree.path || recorded.recordedBaseDir !== tree.recordedBaseDir) {
 			throw new Error("Task worktree ownership, base or branch mismatch; preserved for reconciliation");
 		}
-		if (owner.writerId !== null) throw new Error("Task worktree has an active or unknown writer");
+		if ((owner.baseRef ?? "HEAD") !== (input.baseRef ?? "HEAD")) throw new Error("Task worktree base ref changed");
+		if (owner.release || owner.writerId !== null) throw new Error("Task worktree has an active or unknown writer or release");
 		owner.writerId = writerId;
 		manifest.updatedAt = Date.now();
 		writePrivateAtomicJson(manifestPath, manifest);
+		return checkoutId;
 	});
-	return () => withHandoffWriteLock(taskHandoffPath(commonDir, spec, task), () => {
+	const endWrite = () => withHandoffWriteLock(taskHandoffPath(commonDir, spec, task), () => {
 		const manifest = readParallelHandoffManifest(manifestPath);
 		const owner = manifest?.groups[0]?.taskWorktree;
-		if (!manifest || manifest.runId !== runId || owner?.writerId !== writerId) return;
+		if (!manifest || manifest.runId !== runId || owner?.writerId !== writerId || owner.release) return;
 		owner.writerId = null;
 		manifest.updatedAt = Date.now();
 		writePrivateAtomicJson(manifestPath, manifest);
 	});
+	return { endWrite, grant: { writerId, checkoutId, spec, task } };
 }
 
 export function parallelHandoffPath(baseDir: string, runId?: string): string {

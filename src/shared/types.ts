@@ -514,7 +514,13 @@ export interface ParallelHandoffGroup {
 		task: string;
 		parentSessionId: string;
 		checkoutId: string;
+		baseRef?: string;
 		writerId: string | null;
+		release?: {
+			state: "removing" | "released";
+			writerId: string; writerPid: number; requestId: string; nativeSessionId: string;
+			commit: string; integrationBranch: string; expectedHead: string;
+		};
 	};
 	cleanup: {
 		state: "complete" | "partial";
@@ -1861,7 +1867,7 @@ export interface HerdrLocalMachineReference {
 	/** Private launch proof captured in the parent, including for a detached runner. */
 	windowsParent?: { marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null };
 	/** Parallel writer: the bridge must observe the reserved branch at this base before receiving a prompt. */
-	taskCheckout?: { branch: string; baseCommit: string };
+	taskCheckout?: { branch: string; baseCommit: string; grant?: { writerId: string; checkoutId: string; spec: string; task: string } };
 	session?: string;
 	cwd: string;
 }
@@ -3060,7 +3066,7 @@ export const POLL_INTERVAL_MS = 250;
 export const WIDGET_ANIMATION_INTERVAL_MS = 1000;
 export const MAX_WIDGET_JOBS = 4;
 export const DEFAULT_SUBAGENT_MAX_DEPTH = 2;
-export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
+export const SUBAGENT_ACTIONS = ["list", "get", "models", "children.list", "guide", "validate", "create", "update", "delete", "eject", "disable", "enable", "reset", "mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "worktree.discard", "worktree.cleanup", "worktree.integrate", "worktree.release", "lane.status", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.show", "refine.rollback", "inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close", "status", "debug.run", "grant-spawn-budget", "interrupt", "resume", "steer", "stop", "wait", "reply", "command.status", "command.yield", "command.cancel", "dismiss", "doctor", "watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model", "schedule.create", "schedule.list", "schedule.show", "schedule.history", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"] as const;
 
 export const DEFAULT_FORK_PREAMBLE =
 	"You are a delegated subagent running from a fork of the parent session. " +

@@ -12,6 +12,7 @@ import { acquireTaskWorktree } from "../../src/runs/shared/worktree.ts";
 import { readParallelHandoffManifest, taskHandoffPath } from "../../src/runs/shared/parallel-handoff.ts";
 import type { SingleResult } from "../../src/shared/types.ts";
 import { continuationFixture } from "../support/windows-herdr-continuation.ts";
+import { startupProbe } from "../support/windows-herdr-startup.ts";
 
 // Opt in only. The Pi CLIs, Herdr TUI server, tool calls and Git checkouts are real.
 // A loopback model supplies deterministic completions. No Pi events or results are injected.
@@ -44,14 +45,15 @@ function writersExited(log: string, background: boolean, children: number): bool
 const scenarios = [
 	"foreground", "background", "wrong-channel", "interrupted", "lost-result",
 	"lost-tool", "decision", "refused", "aborted", "failed",
-	"parallel", "parallel-background", "parallel-conflict", "parallel-interrupted",
+	"parallel", "parallel-background", "parallel-conflict", "parallel-interrupted", "parallel-integration",
 	"idle-resume", "busy-follow-up",
 ] as const;
 const host = process.env.PI_SUBAGENTS_WINDOWS_HERDR_HOST;
-for (const scenario of scenarios) for (const shell of scenario === "foreground" || scenario === "parallel" ? ["PowerShell", "Git Bash"] : scenario === "parallel-interrupted" ? ["PowerShell"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled || (scenario.startsWith("parallel") && !host) }, async (t) => {
+for (const scenario of scenarios) for (const shell of scenario === "foreground" || scenario === "parallel" ? ["PowerShell", "Git Bash"] : scenario === "parallel-interrupted" ? ["PowerShell"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled || (scenario.startsWith("parallel") && scenario !== "parallel-integration" && !host) }, async (t) => {
 	const parallel = scenario.startsWith("parallel"), interrupted = scenario === "parallel-interrupted";
-	const asyncBatch = scenario === "parallel-background";
-	if (parallel) assert.ok(host && fs.statSync(host).isFile(), "Set PI_SUBAGENTS_WINDOWS_HERDR_HOST to the isolated pi-herdr-subagents src/index.js");
+	const asyncBatch = scenario === "parallel-background", integrating = scenario === "parallel-integration";
+	const withHost = parallel && !integrating;
+	if (withHost) assert.ok(host && fs.statSync(host).isFile(), "Set PI_SUBAGENTS_WINDOWS_HERDR_HOST to the isolated pi-herdr-subagents src/index.js");
 	const refused = scenario === "refused", aborted = scenario === "aborted", decision = scenario === "decision" || refused || aborted;
 	const continuation = scenario === "idle-resume" || scenario === "busy-follow-up";
 	const background = scenario === "background" || scenario === "lost-tool" || continuation, fault = scenario === "wrong-channel" || scenario === "interrupted";
@@ -79,6 +81,7 @@ for (const scenario of scenarios) for (const shell of scenario === "foreground" 
 		HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root, XDG_CONFIG_HOME: root, XDG_STATE_HOME: root,
 		TEMP: root, TMP: root, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "NUL",
 		...(parallel ? { PI_HERDR_MAX_PANES: "2", PI_HERDR_STATUS: "0" } : {}),
+		...(integrating ? { GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_EMAIL: "fixture@example.invalid" } : {}),
 		HERDR_CONFIG_PATH: path.join(config, "config.toml"), HERDR_SESSION: session, TERM: "xterm-256color", PSA_BIN: bin };
 	// Pass PATH explicitly at pane creation. Otherwise portable-pty reloads the registry PATH.
 	// An isolated built package may be tested against another Pi without changing the repository's dependencies.
@@ -98,7 +101,10 @@ if (${scenario === "wrong-channel"}) fs.writeFileSync(path.join(dir, 'manifest.j
 }), {flag:'wx'});
 process.exitCode = 7;`);
 	const interrupt = fault ? `if defined PI_SUBAGENTS_HERDR_BRIDGE (\r\n"${process.execPath}" "${stub}"\r\nexit /b 7\r\n)\r\n` : "";
-	fs.writeFileSync(path.join(bin, "pi.cmd"), `@echo off\r\n${interrupt}"${process.execPath}" "${cli}" --offline --no-approve --no-context-files %*\r\n`);
+	const probeStartup = integrating ? startupProbe(root, cli, agent) : undefined;
+	const cmdTrace = probeStartup ? `>>"${path.join(root, "shell-start.log")}" echo pi.cmd\r\n` : "";
+	const preload = probeStartup ? `--require "${probeStartup.preload}" ` : "";
+	fs.writeFileSync(path.join(bin, "pi.cmd"), `@echo off\r\n${interrupt}${cmdTrace}"${process.execPath}" ${preload}"${cli}" --offline --no-approve --no-context-files %*\r\n`);
 	fs.writeFileSync(env.HERDR_CONFIG_PATH, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(terminal)}\nshell_mode = "non_login"\n[update]\nversion_check = false\nmanifest_check = false\n`);
 	for (const cwd of [parent, child]) execFileSync(git, ["init", "-q"], { cwd, env });
 	const proof = randomUUID(), followUp = randomUUID(), reply = path.join(root, "reply.txt");
@@ -121,10 +127,10 @@ process.exitCode = 7;`);
 		baseDir: path.join(root, "worktrees"),
 	}) : undefined;
 	const priorGrant = conflict && fs.readFileSync(conflict.handoffPath, "utf8");
-	if (scenario === "parallel" && shell === "PowerShell") {
+	if (integrating || (scenario === "parallel" && shell === "PowerShell")) {
 		const dir = path.join(agent, "extensions", "subagent");
 		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ asyncByDefault: false }));
+		fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ asyncByDefault: false, ...(integrating ? { authorityPolicy: { discardWorktree: "auto" } } : {}) }));
 	}
 	const integrationFile = path.join(agent, "herdr-agent-state.ts");
 	fs.writeFileSync(integrationFile, integration);
@@ -137,7 +143,8 @@ export default function(pi) {
   const writer = (role, pid) => appendFileSync(${JSON.stringify(writers)}, role + ':' + pid + '\\n');
   writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
   const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
-  if (${parallel}) pi.on('session_start', (_, ctx) => record({status:'session', id:ctx.sessionManager.getSessionId(), pane:process.env.HERDR_PANE_ID, cwd:process.cwd()}));
+  if (${integrating}) record({status:'observer', at:Date.now(), pane:process.env.HERDR_PANE_ID, pid:process.pid});
+  if (${parallel}) pi.on('session_start', (_, ctx) => record({status:'session', at:Date.now(), id:ctx.sessionManager.getSessionId(), pane:process.env.HERDR_PANE_ID, cwd:process.cwd(), pid:process.pid, file:ctx.sessionManager.getSessionFile()}));
   if (process.env.PI_SUBAGENTS_HERDR_BRIDGE) {
     pi.on('message_end', ({message}) => {
       if (message.role === 'assistant' && message.content.some(c => c.text === 'interactive ${followUp}')) appendFileSync(${JSON.stringify(reply)}, 'seen');
@@ -218,13 +225,14 @@ export default function(pi) {
 }`);
 	const tools = parallel ? "bash" : decision ? "read, contact_supervisor" : "read";
 	fs.writeFileSync(path.join(agent, "agents", "tabcheck.md"), `---\nname: tabcheck\ndescription: Check local evidence\ntools: ${tools}\n---\nReturn the requested evidence.`);
-	fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "local", defaultThinkingLevel: "off", defaultProjectTrust: "never", extensions: [integrationFile, entry, observer, ...(parallel ? [path.resolve(host!)] : [])], subagents: { asyncByDefault: false } }));
+	fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "local", defaultThinkingLevel: "off", defaultProjectTrust: "never", extensions: [integrationFile, entry, observer, ...(withHost ? [path.resolve(host!)] : [])], subagents: { asyncByDefault: false } }));
 	const completed = (e: { status: string }) => e.status === "completed" || e.status === "complete";
 	let parentResult: string | undefined, readResult: string | undefined, dispatches = 0;
 	const question = `Read the checkout? ${randomUUID()}`, answer = refused ? JSON.stringify({ decision: "deny", reason: "checkout not approved" }) : `Proceed ${randomUUID()}`;
 	let asks = 0, replies = 0, continued = 0, failures = 0, waiting = false, turnId: string | undefined, runId: string | undefined;
 	let questionId: string | undefined, automatic = 0;
-	const call = (name: string, args: object) => ({ tool_calls: [{ index: 0, id: `call_${name}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+	let operation: { op: string; checkout: object } | undefined, response: string | undefined, serial = 0;
+	const call = (name: string, args: object) => ({ tool_calls: [{ index: 0, id: `call_${name}${operation ? ++serial : ""}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 	const model = http.createServer(async (req, res) => {
 		let body = "";
 		for await (const chunk of req) body += chunk;
@@ -233,10 +241,11 @@ export default function(pi) {
 		const last = messages.at(-1);
 		const tool = isParent ? "subagent" : parallel ? "bash" : "read";
 		const key = keys.find(k => JSON.stringify(messages).includes(`${k}-${proof}`));
+		const targetFile = integrating ? `${key}.txt` : file;
 		const args = parallel ? isParent ? {
-			tasks: keys.map(k => ({ agent: "tabcheck", task: `Commit ${k}-${proof} in ${file}` })), cwd: source, async: asyncBatch, output: false,
+			tasks: keys.map(k => ({ agent: "tabcheck", task: `Commit ${k}-${proof} in ${integrating ? `${k}.txt` : file}` })), cwd: source, async: asyncBatch, output: false,
 			options: { machine: "local", acceptance: false, taskWorktrees: { spec: "s1", baseCommit: baseline[0], keys } },
-		} : { command: `echo ${key}-${proof} > ${file} && git add ${file} && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm ${key} && git rev-parse HEAD` }
+		} : { command: `echo ${key}-${proof} > ${targetFile} && git add ${targetFile} && git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm ${key} && git rev-parse HEAD` }
 			: isParent ? { agent: "tabcheck", task: "Read proof.txt once", cwd: child, async: background, options: { machine: "local", acceptance: false } } : { path: "proof.txt" };
 		let delta: object;
 		const history = JSON.stringify(messages);
@@ -247,7 +256,12 @@ export default function(pi) {
 			res.end(JSON.stringify({ error: { message: "Fixture model rejected continuation", type: "invalid_request_error" } }));
 			return;
 		}
-		if (fixture) {
+		if (operation && isParent) {
+			const declared = tools.some((t: { function: { name: string } }) => t.function.name === "subagent_worktree");
+			if (last.role === "user" && !declared) delta = call("tool_search", { query: "subagent_worktree" });
+			else if (declared && (last.role === "user" || last.tool_call_id?.startsWith("call_tool_search"))) delta = call("subagent_worktree", operation);
+			else { response = JSON.stringify(last.content); delta = { content: "observed operation" }; }
+		} else if (fixture) {
 			delta = await fixture.respond(isParent, messages);
 		} else if (scenario === "decision" && !isParent && history.includes(followUp)) {
 			automatic++;
@@ -396,6 +410,7 @@ export default function(pi) {
 		let samples = 0;
 		const result = await until(async () => {
 			const view = await snapshot();
+			probeStartup?.sample(view.agents, pane);
 			assert.equal(view.focused_pane_id, pane);
 			assert.equal(view.workspaces.length, initial.workspaces.length);
 			assert.ok(view.panes.length <= initial.panes.length + 2 && view.tabs.length <= initial.tabs.length + 2);
@@ -452,7 +467,7 @@ export default function(pi) {
 		assert.equal(started.size, 2, result.slice(0, 300));
 		assert.equal(after.tabs.length, initial.tabs.length + 2);
 		assert.equal(after.panes.length, initial.panes.length + 2);
-		assert.ok(events.some(e => e.status === "host-probe"));
+		if (withHost) assert.ok(events.some(e => e.status === "host-probe"));
 		assert.deepEqual(events.filter(completed).map(e => e.workflowKey), ["task-2", "task-1"]);
 		const results: (SingleResult & { output?: string })[] = events.find(e => e.status === (asyncBatch ? "batch" : "result"))?.results;
 		assert.equal(results?.length, 2, result.slice(0, 300));
@@ -462,6 +477,7 @@ export default function(pi) {
 		assert.equal(new Set(results.map(r => r.nativeMachine?.finalGit?.branch)).size, 2);
 		assert.equal(new Set(results.map(r => r.nativeMachine?.receipt?.nativeSessionId)).size, 2);
 		assert.equal(gitIn(parent, "worktree", "list", "--porcelain").match(/^worktree /gmu)?.length, 3);
+		const writers = [];
 		for (const [index, key] of keys.entries()) {
 			const workflowKey = `task-${index + 1}`;
 			const { runId, nativeMachine: machine, output } = results.find(r => r.workflowKey === workflowKey)!;
@@ -484,11 +500,16 @@ export default function(pi) {
 			assert.equal(machine.finalGit?.head, head);
 			assert.equal(machine.finalGit?.branch, branch);
 			assert.equal(gitIn(cwd, "rev-parse", "HEAD^"), baseline[0]);
-			assert.equal(gitIn(cwd, "show", `HEAD:./${file}`), `${key}-${proof}`);
+			assert.equal(gitIn(cwd, "show", `HEAD:./${integrating ? `${key}.txt` : file}`), `${key}-${proof}`);
 			assert.equal(gitIn(cwd, "status", "--porcelain"), "");
 			assert.ok((asyncBatch ? output : result)?.includes(`committed ${key}`), result.slice(0, 300));
 			assert.ok(result.includes(`${workflowKey} ${runId} ${actual.id} ${branch}@${head}`), "parent must receive native evidence independent of child text");
 			await until(() => ready(pi), "interactive child");
+			if (integrating) {
+				assert.ok(result.includes(`request=${machine.receipt.requestId}`), "parent needs the exact turn for release");
+				writers.push({ key, pi, actual, head, branch, runId, cwd, requestId: machine.receipt.requestId });
+				continue;
+			}
 			await rpc.call("agent.prompt", { target: pi.pane_id, text: `Confirm ${followUp}` });
 			await until(() => fs.existsSync(reply) && fs.readFileSync(reply, "utf8") === "seen".repeat(index + 1), "interactive reply");
 			t.diagnostic(`${key} ${runId} ${actual.id} ${pi.tab_id} ${pi.pane_id} ${branch} ${head}`);
@@ -496,6 +517,65 @@ export default function(pi) {
 		assert.deepEqual(parentState(), baseline);
 		assert.equal((await snapshot()).focused_pane_id, pane);
 		t.diagnostic(`${samples} focus/layout samples; parent clean at ${baseline[0]}`);
+		if (integrating) {
+			const manage = async (op: string, checkout: object) => {
+				await until(() => ready(owner), "parent ready for task operation");
+				operation = { op, checkout };
+				response = undefined;
+				await rpc.call("agent.prompt", { target: pane, text: `Perform the authorized ${op} check ${randomUUID()}` });
+				const text = await until(() => response, `parent Pi ${op} result`);
+				operation = undefined;
+				t.diagnostic(`${op}: ${text.slice(0, 420)}`);
+				return text;
+			};
+			const integrationBranch = "integrate/test", baseCommit = baseline[0]!;
+			let expectedHead = baseCommit;
+			for (const { key, head: commit, runId } of writers) {
+				const merged = await manage("integrate", { spec: "s1", task: key, runId, baseCommit, commit, integrationBranch, expectedHead, authorized: true, createIntegration: key === "api", policy: "no-ff" });
+				assert.match(merged, /Integrated s1/u);
+				assert.equal(gitIn(parent, "show", "-s", "--format=%P", integrationBranch), `${expectedHead} ${commit}`);
+				expectedHead = gitIn(parent, "rev-parse", integrationBranch);
+				assert.ok(merged.includes(expectedHead));
+			}
+			for (const { key, head: commit, runId, requestId, pi, actual, branch, cwd } of writers) {
+				const checkout = { spec: "s1", task: key, runId, requestId, baseCommit, commit, integrationBranch, expectedHead, authorized: true };
+				const busy = await manage("release", checkout);
+				assert.match(busy, /writer.*active/iu);
+				assert.match(busy, /window.*active/iu);
+				assert.ok(fs.existsSync(cwd));
+				assert.ok(await ready(pi));
+				await rpc.call("agent.prompt", { target: pi.pane_id, text: "/quit" });
+				assert.ok(Number.isSafeInteger(actual.pid) && actual.pid > 0);
+				await until(() => {
+					try { process.kill(actual.pid, 0); return false; }
+					catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+				}, "writer process exit");
+				const view = await snapshot();
+				if (view.tabs.some(tab => tab.tab_id === pi.tab_id)) {
+					assert.match(await manage("release", checkout), /window.*active/iu);
+					const current = await snapshot();
+					const owned = current.panes.filter((p: any) => p.tab_id === pi.tab_id) as { pane_id: string; terminal_id: string }[];
+					assert.equal(current.focused_pane_id, pane);
+					assert.equal(owned.length, 1);
+					assert.equal(owned[0]?.pane_id, pi.pane_id);
+					assert.equal(owned[0]?.terminal_id, pi.terminal_id);
+					assert.ok(!current.agents.some(a => a.pane_id === pi.pane_id && a.agent_session));
+					await rpc.call("pane.close", { pane_id: pi.pane_id });
+				}
+				await until(async () => !(await snapshot()).tabs.some(tab => tab.tab_id === pi.tab_id), "fixture Tab exit");
+				assert.match(await manage("release", checkout), /Released s1/u);
+				assert.equal(fs.existsSync(path.dirname(cwd)), false);
+				assert.equal(gitIn(parent, "rev-parse", branch), commit);
+				assert.equal(gitIn(parent, "show", `${integrationBranch}:app 子/${key}.txt`), `${key}-${proof}`);
+				assert.ok(fs.statSync(actual.file).size > 0);
+				assert.ok(fs.existsSync(taskHandoffPath(path.join(parent, ".git"), "s1", key)));
+				assert.match(await manage("release", checkout), /already released/iu);
+				t.diagnostic(`${key}: writer ${actual.pid} exited, ${pi.tab_id} gone, ${branch}@${commit} and transcript retained`);
+			}
+			assert.deepEqual(parentState(), baseline);
+			assert.equal(gitIn(parent, "worktree", "list", "--porcelain").match(/^worktree /gmu)?.length, 2);
+			assert.equal((await snapshot()).focused_pane_id, pane);
+		}
 		return;
 	}
 	const runDirectory = () => {

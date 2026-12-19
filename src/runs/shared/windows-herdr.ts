@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { getAgentDir } from "../../shared/utils.ts";
+import { stableJsonDigest } from "../../shared/launch-contract.ts";
+import type { HerdrRemoteGitStatus, PlacementMachineReference } from "../../shared/types.ts";
+import type { HerdrRunIdentity } from "./herdr-placed-run.ts";
 import { herdrPiRunDir } from "./herdr-pi-protocol.ts";
 
 // Node's mode bits don't set a Windows DACL. Use Windows PowerShell's inbox .NET
@@ -149,7 +152,21 @@ export function windowsBridgePath(dir: string, runId: string): string {
 	return `\\\\.\\pipe\\${owner.pipe}`;
 }
 
-export function readWindowsRecord(dir: string, file: "owner.json" | "manifest.json" | "launch.json"): Record<string, unknown> {
+/** Private, turn-specific proof. Never add these fields to the delivery receipt or machine result. */
+export function taskRecoveryDigest(identity: HerdrRunIdentity, machine: PlacementMachineReference, receipt: object, git: HerdrRemoteGitStatus): string {
+	const file = identity.sessionFile;
+	if (!file || !path.isAbsolute(file)) throw new Error("Missing recovery transcript.");
+	const stat = fs.lstatSync(file);
+	if (!stat.isFile() || stat.nlink !== 1 || !stat.size || fs.realpathSync.native(file).toLowerCase() !== file.toLowerCase()) throw new Error("Missing or redirected recovery transcript.");
+	const data = fs.readFileSync(file);
+	const end = data.indexOf(10);
+	if (end < 0 || !data.subarray(end + 1).toString("utf8").trim()) throw new Error("Incomplete recovery transcript.");
+	const header = JSON.parse(data.subarray(0, end).toString("utf8"));
+	if (header.type !== "session" || header.id !== identity.nativeSessionId || header.cwd !== identity.cwd) throw new Error("Recovery transcript identity changed.");
+	return stableJsonDigest({ identity, machine, receipt, git, transcript: createHash("sha256").update(data).digest("hex") });
+}
+
+export function readWindowsRecord(dir: string, file: "owner.json" | "manifest.json" | "launch.json" | "receipt.json" | "control.json" | "task-recovery.json"): Record<string, unknown> {
 	const record = path.join(dir, file), stat = fs.lstatSync(record);
 	if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 64 * 1024 || fs.realpathSync.native(dir).toLowerCase() !== dir.toLowerCase()) throw new Error("Unsafe Windows bridge record.");
 	return JSON.parse(fs.readFileSync(record, "utf8"));

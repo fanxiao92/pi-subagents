@@ -80,6 +80,54 @@ test("Windows: a second task cannot create its Tab between the first shell and a
 	assert.deepEqual(order, ["2:tab.create", "2:agent.start", "3:tab.create", "3:agent.start"]);
 });
 
+test("Windows: a launch record can precede a rejected agent.start without any prompt or second start", { skip: process.platform !== "win32" }, async t => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "startup-order-"));
+	const old = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = root;
+	t.after(() => { if (old === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = old; });
+	const windowsParent = { marker: "fixture", workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1", terminalId: "term_1", sessionId: "parent", sessionFile: null };
+	const parent = { workspace_id: "w1", tab_id: "w1:t1", pane_id: "w1:p1", terminal_id: "term_1", agent: "pi", agent_session: { source: "herdr:pi", agent: "pi", kind: "id", value: "parent" } };
+	const child = { workspace_id: "w1", tab_id: "w1:t2", pane_id: "w1:p2", terminal_id: "term_2" };
+	const calls: string[] = [];
+	const client = { async call(method: string) {
+		calls.push(method);
+		if (method === "session.snapshot") return { type: "session_snapshot", snapshot: {
+			version: "0.9.5", protocol: 22, workspaces: [parent], tabs: [parent], panes: [parent], agents: [parent],
+		} };
+		if (method === "tab.create") return { type: "tab_created", tab: child, root_pane: child };
+		throw new Error("start refused");
+	} };
+	await assert.rejects(herdrPaneHost.launch({ client } as Parameters<typeof herdrPaneHost.launch>[0], {
+		provider: "herdr", id: "local", socket: "fixture", cwd: root, windowsParent,
+	}, "run", root, { name: "pi-child", kind: "pi", args: [] }, async owned => {
+		assert.equal(owned.terminalId, child.terminal_id);
+		calls.push("record launch");
+	}), /start refused/u);
+	assert.deepEqual(calls, ["session.snapshot", "tab.create", "record launch", "agent.start"]);
+});
+
+test("Windows: isolated startup probe distinguishes pre-observer exit from manifest publication without printing inputs", async () => {
+	const { startupProbe } = await import("../support/windows-herdr-startup.ts");
+	const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "startup trace-")));
+	const cli = path.join(root, "fixture.cjs"), agent = path.join(root, "private-agent");
+	const id = "test_child_1", dir = path.join(agent, "pi-subagents", "herdr-runs", id);
+	fs.mkdirSync(dir, { recursive: true });
+	fs.writeFileSync(cli, "// No Pi, shell, host, bridge, permissions or timers.\n");
+	const { preload, trace } = startupProbe(root, cli, agent);
+	const run = () => execFileSync(process.execPath, ["--require", preload, cli, "private input"], { cwd: root, env: {
+		SystemRoot: process.env.SystemRoot, PI_SUBAGENTS_HERDR_BRIDGE: "1", PI_SUBAGENTS_HERDR_RUN_ID: id,
+		PI_SUBAGENTS_HERDR_RUNTIME_DIR: dir, HERDR_PANE_ID: "w1:p2", SECRET: "must not appear",
+	} });
+	run();
+	fs.writeFileSync(path.join(dir, "manifest.json"), "not a real manifest; presence alone is not authentication");
+	run();
+	const raw = fs.readFileSync(trace, "utf8");
+	assert.doesNotMatch(raw, /private|must not appear|manifest\.json|not a real|fixture\.cjs/iu);
+	const events = raw.trim().split("\n").map(line => JSON.parse(line));
+	assert.deepEqual(events.map(e => [e.stage, e.manifest]), [["node", false], ["exit", false], ["node", true], ["exit", true]]);
+	assert.ok(events.every(e => e.cli && e.bridge && e.runtime && e.pane === "w1:p2" && e.pid > 0 && e.at > 0));
+});
+
 test("Windows: the native session exposes lettered Tab and Pane handles only for its own workspace", t => {
 	const { session } = fixture(t, () => {});
 	const handles = { workspaceId: "wJ", tabId: "wJ:tA", paneId: "wJ:pB0", terminalId: "term_662e8c241fd4a2" };
@@ -126,6 +174,28 @@ test("Windows: reject an impostor on the expected pipe without disclosing the pr
 	// Widen access on a disposable, empty manifest only, never on the real key or its directory.
 	execFileSync(path.join(process.env.SystemRoot!, "System32", "icacls.exe"), [manifest, "/grant", "*S-1-1-0:R"]);
 	await assert.rejects(verifyWindowsBridge(runId, pipe, process.pid), /Cannot verify Windows/u);
+});
+
+test("Windows: a task writer leaves the delivery receipt exactly equal to the native result and keeps recovery evidence private", async t => {
+	const finalGit = { head: "b".repeat(40), branch: "writer", dirty: false };
+	const { session, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("event", { event: { type: "message_end", message: assistant } });
+		send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant, finalGit });
+	});
+	const dir = fs.realpathSync.native(session.identity.runtimeDir);
+	const sessionFile = path.join(dir, "session.jsonl");
+	fs.writeFileSync(sessionFile, [JSON.stringify({ type: "session", id: "native", cwd: dir }), JSON.stringify({ type: "message", message: assistant }), ""].join("\n"));
+	Object.assign(session.identity, { runtimeDir: dir, sessionFile, cwd: dir, writerPid: process.pid, runnerPid: null, machineId: "local" });
+	Object.assign(session.owner.machine, { id: "local", cwd: dir, windowsParent: { sessionId: "parent" }, taskCheckout: {
+		branch: "writer", baseCommit: "a".repeat(40), grant: { writerId: "private-grant", checkoutId: "private-checkout", spec: "s1", task: "api" },
+	} });
+	await session.prompt("private-task");
+	assert.equal(receipt().state, "settled");
+	assert.deepEqual(receipt(), session.machineEvidence.receipt, "delivery and recovery compare the whole receipt");
+	assert.deepEqual(session.machineEvidence.final, finalGit);
+	assert.doesNotMatch(JSON.stringify(session.machineEvidence), /transcript|private-|writerPid|checkoutId|session\.jsonl/u);
+	assert.ok(fs.statSync(path.join(dir, "task-recovery.json")).size > 0);
 });
 
 test("Windows: ignore stale and premature delivery; require this request's acceptance and drained queue", async t => {

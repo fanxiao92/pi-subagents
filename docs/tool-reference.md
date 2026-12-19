@@ -316,7 +316,7 @@ They belong to the namespace `subagents`. Only the parent session gets them, and
 | [`subagent_schedule`](#subagent_schedule) | `create`, `list`, `show`, `history`, `pause`, `resume`, `run`, `run-due`, `delete` | `scheduledRuns.enabled: false` |
 | [`subagent_mission`](#subagent_mission) | `create`, `list`, `show`, `update`, `resolve-decision`, `attach-run`, `close` | `disabledFeatures` lists `missions` |
 | [`subagent_lane`](#subagent_lane) | `status`, `recordMerge`, `recordSupersession` | `lane-management` |
-| [`subagent_worktree`](#subagent_worktree) | `cleanup`, `discard` | `lane-management` |
+| [`subagent_worktree`](#subagent_worktree) | `cleanup`, `discard`, `integrate`, `release` | `lane-management` |
 | [`subagent_agent_edit`](#subagent_agent_edit) | `create`, `update`, `delete`, `eject`, `disable`, `enable`, `reset` | `agent-management` |
 | [`subagent_refine`](#subagent_refine) | `refine`, `show`, `rollback` | `agent-management` |
 | [`subagent_watchdog`](#subagent_watchdog) | `status`, `check`, `configure`, `recommend-model` | `watchdog` |
@@ -356,7 +356,7 @@ Records merge or replacement evidence for a lane in a parallel handoff manifest.
 
 ### `subagent_worktree`
 
-Cleans up or discards managed worktrees. Fields: `repo`, `mode` (`plan` or `apply`), `planId`, `handoffPath`, `cwd`. `cleanup` with `mode: "plan"` saves a plan; `mode: "apply"` with `repo` and the reviewed `planId` removes what the plan allows. `discard` takes `handoffPath` and is the separate, explicitly authorized destructive discard. See [Reviewed worktree cleanup](#reviewed-worktree-cleanup).
+Cleans up or discards managed worktrees. Fields: `repo`, `mode` (`plan` or `apply`), `planId`, `handoffPath`, `cwd`. `cleanup` with `mode: "plan"` saves a plan; `mode: "apply"` with `repo` and the reviewed `planId` removes what the plan allows. `discard` takes `handoffPath` and is the separate, explicitly authorized destructive discard. See [Reviewed worktree cleanup](#reviewed-worktree-cleanup). For Windows Herdr `taskWorktrees`, use `integrate` or `release` with a [parent-approved checkout](#integrating-and-releasing-task-checkouts) instead.
 
 ### `subagent_agent_edit`
 
@@ -757,6 +757,29 @@ subagent_workflow({ file: "./review.js", options: { share: true } })
 ```
 
 This is disabled by default. Session data may contain source code, paths, environment variables, credentials, or other sensitive output. You need `gh` installed and authenticated.
+
+## Integrating and releasing task checkouts
+
+Use `subagent_worktree` from the original Windows Herdr parent, in the same source checkout. This is separate from ordinary `worktree: true` cleanup. The parent chooses **one** reviewed task commit, destination, order and merge policy per call. Use full Git object IDs, the original spec and task key, and the child run ID (not the Tab number). Never infer approval from a settled request or a closed window. Set `authorized: true` only for the specific approved operation.
+
+```js
+const reviewed = { spec: "s1", task: "api", runId, baseCommit, commit, integrationBranch: "integrate/s1" };
+subagent_worktree({ op: "integrate", checkout: {
+  ...reviewed, authorized: true, expectedHead: baseCommit, createIntegration: true, policy: "no-ff"
+} });
+```
+
+The first call creates a **new** branch and dedicated `.integration` checkout alongside the task checkouts. For each next call omit `createIntegration`, use the last verified integration HEAD as `expectedHead`, and choose `ff-only`, `ff` or `no-ff`. The parent checkout does not move. On conflict, drift, a busy repository or an uncertain result, stop and inspect the retained worktree and records. No automatic reset, retry or conflict resolution.
+
+After reviewing the final integration HEAD and separately approving removal, use the exact `request=` from the parent report, not a supervisor question ID:
+
+```js
+subagent_worktree({ op: "release", checkout: {
+  ...reviewed, authorized: true, expectedHead: finalIntegrationHead, requestId
+} });
+```
+
+`release` also obeys `discardWorktree` policy. It does not stop a process or close a Tab. It checks process exit, the original host's window indexes, ownership, clean Git state (including ignored files), the merged commit and private recovery proof. Missing evidence, an active writer, a changed session or a handback without matching fresh proof blocks removal. Do not supply a path, `repo`, `handoffPath`, cleanup mode or plan ID. A successful release removes only that linked checkout, retaining its branch, original delivery receipt, transcript, private proof and handoff. An identical confirmed request reports the previous result without reapplying it. Never replay a pending removal.
 
 ## Reviewed worktree cleanup
 
