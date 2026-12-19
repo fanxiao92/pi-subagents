@@ -23,7 +23,8 @@ export default function (pi: ExtensionAPI) {
 				action, sessionId: ctx.sessionManager.getSessionId(), respond(answer: Promise<unknown>) { response = answer; },
 			});
 			const answer = response ? await response : { ok: false, reason: "unavailable" };
-			appendFileSync(log, JSON.stringify({ action, answer }) + "\n");
+			const hostCommand = pi.getCommands().some(cmd => cmd.source === "extension" && cmd.name === "herdr-subagents");
+			appendFileSync(log, JSON.stringify({ action, answer, hostCommand, bridge: process.env.PI_SUBAGENTS_HERDR_RUN_ID }) + "\n");
 		},
 	});
 }

@@ -148,6 +148,67 @@ describe("Windows Herdr native dispatch", { skip: process.platform !== "win32" }
 		assert.deepEqual(calls, ["session.snapshot"]);
 	});
 
+	it("rechecks a parallel checkout across clock ticks but refuses a different parent, owner or checkout", async t => {
+		insideHerdr();
+		const { resolveWindowsHerdrPlacement } = await import("../../src/runs/shared/herdr-machine.ts");
+		const { stableJsonDigest } = await import("../../src/shared/launch-contract.ts");
+		const socket = process.env.HERDR_SOCKET_PATH!;
+		fs.mkdirSync(path.dirname(socket), { recursive: true });
+		fs.writeFileSync(socket, "1:1234");
+		const input = { cwd: tempDir, sessionId: "session-123", sessionFile: null };
+		const checkout = path.join(tempDir, "writer");
+		fs.mkdirSync(checkout);
+		const observedAt = Date.now();
+		t.mock.timers.enable({ apis: ["Date"], now: observedAt });
+		// Simulate only the read-only Windows process/pipe query; keep the real snapshot RPC.
+		const checks: { control: boolean; parentPid?: number; observedAt?: number }[] = [];
+		const original = childProcess.execFile;
+		Object.assign(childProcess, { execFile(file: string, _args: string[], options: { env: NodeJS.ProcessEnv }, done: (err: null) => void) {
+			assert.equal(path.basename(file), "powershell.exe");
+			checks.push(JSON.parse(options.env.PI_HERDR_CHECK!));
+			done(null);
+		} });
+		syncBuiltinESMExports();
+		try {
+			const snapshot = parentSnapshot();
+			const resolve = async (request: Parameters<typeof resolveWindowsHerdrPlacement>[0]) => {
+				let result: Awaited<ReturnType<typeof resolveWindowsHerdrPlacement>>;
+				await withServer({ result: { type: "session_snapshot", snapshot } }, async () => { result = await resolveWindowsHerdrPlacement(request); });
+				return result!;
+			};
+			const parent = await resolve(input);
+			assert.ok(typeof parent !== "string", String(parent));
+			assert.equal(parent.windowsParent?.delivery?.observedAt, observedAt);
+			const expected = { ...parent, cwd: checkout };
+			const admission = { observedAt, placementDigest: stableJsonDigest(expected) };
+			t.mock.timers.setTime(observedAt + 1);
+			const placed = await resolve({ ...input, stepCwd: checkout, admission });
+			assert.deepEqual(placed, expected);
+			assert.partialDeepStrictEqual(checks.at(-1), { control: true, parentPid: process.pid, observedAt });
+
+			const changed = /changed after admission.*No child launched/u;
+			const recheck = { ...input, stepCwd: checkout, admission };
+			assert.match(String(await resolve({ ...recheck, stepCwd: tempDir })), changed, "a different existing checkout");
+			const identity = parent.windowsParent!, delivery = identity.delivery!;
+			for (const [field, prior] of Object.entries({
+				marker: { ...identity, marker: "1:1233" },
+				session: { ...identity, sessionId: "previous-parent" },
+				pid: { ...identity, delivery: { ...delivery, pid: process.pid + 1 } },
+				owner: { ...identity, delivery: { ...delivery, completionOwnerId: "previous-owner" } },
+				results: { ...identity, delivery: { ...delivery, resultsDir: checkout } },
+			})) {
+				const placementDigest = stableJsonDigest({ ...expected, windowsParent: prior });
+				assert.match(String(await resolve({ ...recheck, admission: { observedAt, placementDigest } })), changed, field);
+			}
+			// This is a valid snapshot by itself, but not the terminal admitted above.
+			for (const entry of [...snapshot.panes, ...snapshot.agents]) entry.terminal_id = "term_replaced";
+			assert.match(String(await resolve(recheck)), changed, "a replacement terminal");
+		} finally {
+			childProcess.execFile = original;
+			syncBuiltinESMExports();
+		}
+	});
+
 	it("refuses colliding Windows checkout keys before either parallel task reaches placement", async () => {
 		insideHerdr();
 		await withServer({ error: { message: "unexpected probe" } }, async () => {

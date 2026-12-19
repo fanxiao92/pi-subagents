@@ -5,6 +5,7 @@ import type { ExternalProcessStatus, HerdrCoreLocalMachineReference, HerdrCoreRe
 import { getAgentDir, getProjectConfigDir } from "../../shared/utils.ts";
 import { DIRS } from "../../shared/types.ts";
 import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
+import { stableJsonDigest } from "../../shared/launch-contract.ts";
 import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS } from "./external-cli-contract.ts";
 import type { runExternalCli } from "./external-cli-runner.ts";
 import { herdrLocalEnv, parseHerdrEndpoint, SocketRpcClient } from "./herdr-connection.ts";
@@ -273,8 +274,13 @@ function herdrSavedPlacement(input: ResolveHerdrMachinePlacementInput, catalog: 
 	};
 }
 
+export interface WindowsHerdrAdmission {
+	observedAt: number;
+	placementDigest: string;
+}
+
 /** Read-only, parent-side admission. The runner must recheck the same server and Pi before allocating. */
-export async function resolveWindowsHerdrPlacement(input: { cwd: string; stepCwd?: string; sessionId: string; sessionFile: string | null }): Promise<string | HerdrLocalMachineReference> {
+export async function resolveWindowsHerdrPlacement(input: { cwd: string; stepCwd?: string; sessionId: string; sessionFile: string | null; admission?: WindowsHerdrAdmission }): Promise<string | HerdrLocalMachineReference> {
 	const { cwd, stepCwd, sessionId, sessionFile } = input;
 	const env = process.env;
 	const { HERDR_WORKSPACE_ID: workspaceId, HERDR_TAB_ID: tabId, HERDR_PANE_ID: paneId } = env;
@@ -315,9 +321,14 @@ export async function resolveWindowsHerdrPlacement(input: { cwd: string; stepCwd
 		if (!windowsPiMatches(snapshot, identity)) return "Cannot confirm a unique parent Pi session. Check the Herdr Pi integration and reopen the intended session.";
 		try {
 			const marker = windowsHerdrMarker(socket);
-			await verifyWindowsControl(socket, marker);
-			const delivery = { pid: process.pid, observedAt: Date.now(), completionOwnerId: currentCompletionOwnerId(), resultsDir: DIRS.results };
-			return { provider: "herdr", id: "local", socket, ...(named ? { session } : {}), cwd: launchCwd, windowsParent: { ...identity, marker, delivery } };
+			// A later timestamp could admit a recycled PID. Only the observation is pinned;
+			// the process, delivery owner and all other placement fields must be read afresh.
+			const original = input.admission && { pid: process.pid, observedAt: input.admission.observedAt };
+			await verifyWindowsControl(socket, marker, original);
+			const delivery = { ...(original ?? { pid: process.pid, observedAt: Date.now() }), completionOwnerId: currentCompletionOwnerId(), resultsDir: DIRS.results };
+			const placement: HerdrLocalMachineReference = { provider: "herdr", id: "local", socket, ...(named ? { session } : {}), cwd: launchCwd, windowsParent: { ...identity, marker, delivery } };
+			if (input.admission && stableJsonDigest(placement) !== input.admission.placementDigest) return "Parent or task checkout changed after admission. No child launched.";
+			return placement;
 		} catch (error) {
 			const reason = /check:\d+:[A-Za-z]+/u.exec(String(error))?.[0] ?? "server marker or security API";
 			return `Cannot verify the Herdr server owner (${reason}). Restart Pi in the intended local session.`;

@@ -121,7 +121,7 @@ import { inspectSubagentStatus } from "../background/run-status.ts";
 import { getExternalJobProvider } from "../../api/external-job-provider.ts";
 import { externalJobFollowUpRequestDigest, externalJobFollowUpRequestId, externalJobFollowUpRunId, externalJobPromptDigest, externalJobStableJson } from "../shared/external-job-runner.ts";
 import { externalCliReceiptMetadata, normalizeExternalCliRunnerStatus } from "../shared/external-cli-contract.ts";
-import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement, resolveWindowsHerdrPlacement } from "../shared/herdr-machine.ts";
+import { formatHerdrMachineRunnerUnsupported, resolveMachinePlacement, resolveWindowsHerdrPlacement, type WindowsHerdrAdmission } from "../shared/herdr-machine.ts";
 import { resolvePermissionRules } from "../shared/permissions.ts";
 import { checkRequiredRunnerLauncher, lookupRunnerLauncher, REQUIRE_LAUNCHER_SCOPE_ERROR, resolveAgentRunnerLauncher } from "../shared/runner-launcher.ts";
 import { applyForceTopLevelAsyncOverride } from "../background/top-level-async.ts";
@@ -5420,7 +5420,7 @@ export async function steerWorkflowChildByKey(input: {
 }
 
 // Only a request prepared by its owning workflow may carry the reserved native run id.
-type TaskCheckout = Awaited<ReturnType<typeof acquireTaskWorktree>> & { placementDigest: string; evidence: string[] };
+type TaskCheckout = Awaited<ReturnType<typeof acquireTaskWorktree>> & { admission: WindowsHerdrAdmission; evidence: string[] };
 const taskCheckouts = new WeakMap<SubagentParamsLike, TaskCheckout>();
 
 function parallelTaskCheckouts(plan: NonNullable<SubagentParamsLike["taskWorktrees"]>, source: string, ctx: ExtensionContext, config: ExtensionConfig, baseRef?: string) {
@@ -5437,6 +5437,8 @@ function parallelTaskCheckouts(plan: NonNullable<SubagentParamsLike["taskWorktre
 			if (checkouts.size || calls.length !== plan.keys.length || calls.some(({ key }, i) => key !== `task-${i + 1}`)) throw new Error("taskWorktrees: unexpected parallel group. No children launched.");
 			const parent = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: source, sessionId: parentSessionId, sessionFile: ctx.sessionManager.getSessionFile() ?? null });
 			if (typeof parent === "string") throw new Error(parent);
+			const observedAt = parent.windowsParent?.delivery?.observedAt;
+			if (observedAt === undefined || !Number.isSafeInteger(observedAt) || observedAt < 1) throw new Error(MISSING_HERDR_PARENT);
 			// runs.all waits on this single admission promise. Never hand a partial batch to the executor.
 			for (const [index, { key }] of calls.entries()) {
 				signal.throwIfAborted();
@@ -5447,7 +5449,7 @@ function parallelTaskCheckouts(plan: NonNullable<SubagentParamsLike["taskWorktre
 					});
 					// Recheck the exact same host, parent and control marker for both launches. Only cwd varies.
 					const placementDigest = stableJsonDigest({ ...parent, cwd: checkout.cwd });
-					checkouts.set(key, { ...checkout, placementDigest, evidence });
+					checkouts.set(key, { ...checkout, admission: { observedAt, placementDigest }, evidence });
 				} catch (error) {
 					signal.throwIfAborted();
 					throw new Error(`taskWorktrees: ${key} checkout unavailable. Check the base, source cleanliness and writer ownership. No children launched; existing grants retained.`, { cause: error });
@@ -8153,7 +8155,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const canonicalParams = canonicalizeExecutionParams(effectiveParams, discoveredAgents, discovered.agentDiagnostics, unknownAgentDiagnosticContext);
 		let windowsHerdr: ExecutionContextData["windowsHerdr"];
 		const checkout = taskCheckouts.get(params);
-		if (checkout && (!canonicalParams.windowsHerdr || checkout.parentSessionId !== requestPiSessionId || checkout.cwd !== effectiveParams.machineCwd)) {
+		if (checkout && (!checkout.admission || !canonicalParams.windowsHerdr || checkout.parentSessionId !== requestPiSessionId || checkout.cwd !== effectiveParams.machineCwd)) {
 			return buildRequestedModeError(effectiveParams, "taskWorktrees: checkout or Windows parent identity changed. No child launched.");
 		}
 		if (canonicalParams.windowsHerdr) {
@@ -8173,9 +8175,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (agent.mcpDirectTools?.length) return refuse("Pane placement cannot transfer MCP direct tools. Use an unplaced native Pi child.");
 			if (agent.launcher || effectiveParams.requireLauncher) return refuse("A background runner launcher cannot wrap a pane. Use an unplaced background child.");
 			if (runToolBudget.toolBudget || configToolBudget.toolBudget || agent.toolBudget) return refuse("Pane placement cannot enforce tool budgets. Use an unplaced native Pi child.");
-			const placement = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile });
+			const placement = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile, admission: checkout?.admission });
 			if (typeof placement === "string") return refuse(placement);
-			if (checkout && stableJsonDigest(placement) !== checkout.placementDigest) return refuse("Parent or task checkout changed after admission. No child launched.");
 			windowsHerdr = checkout ? { ...placement, taskCheckout: { branch: checkout.branch, baseCommit: checkout.baseCommit } } : placement;
 		}
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
