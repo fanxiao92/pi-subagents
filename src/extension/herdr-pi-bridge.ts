@@ -268,7 +268,7 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	if (windows) on("turn_start", () => {
 		control?.beginTurn();
 		finalAssistant = undefined;
-		if (activeRequestId) send({ type: "event", requestId: activeRequestId, event: { type: "turn_start" }, nativeSessionId });
+		if (activeRequestId) send({ type: "event", requestId: activeRequestId, ...(control?.manual ? { latest: control.latest } : {}), event: { type: "turn_start" }, nativeSessionId });
 	});
 	on("message_end", (event) => {
 		const message = boundedMessage(event.message as AgentMessage);

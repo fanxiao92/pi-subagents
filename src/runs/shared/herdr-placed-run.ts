@@ -241,9 +241,9 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 		}
 		if (frame.type === "event" && frame.event && typeof frame.event === "object") {
 			const event = frame.event as ChildSessionEvent, message = event.message as AgentMessage | undefined;
+			if (this.windowsLocal && (event.type === "turn_start" || event.type === "message_end") && frame.latest !== this.#manualRequest) return;
 			if (operation && event.type === "turn_start") operation.finalAssistant = undefined;
 			if (event.type === "message_end" && message) {
-				if (this.windowsLocal && frame.latest !== this.#manualRequest) return;
 				if (this.#manualRequest && message.role === "user" && frame.consumed === true) this.#record(this.#manualRequest, "accepted");
 				this.#messages.push(message);
 				if (operation) operation.finalAssistant = message.role === "assistant" ? message : undefined;

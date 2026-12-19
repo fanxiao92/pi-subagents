@@ -371,6 +371,21 @@ test("Windows: a blocked abort and obsolete settlement cannot poison a verified 
 	assert.deepEqual(handbacks, [latest]);
 });
 
+test("Windows: a delayed automatic turn start cannot erase the manual answer before handback", async t => {
+	const latest = `manual_${"f".repeat(24)}`;
+	const { session, receipt, handbacks } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("manual", { latest });
+		send("event", { latest, consumed: true, event: { type: "message_end", message: { role: "user", content: "replacement" } } });
+		send("event", { latest, event: { type: "message_end", message: assistant } });
+		send("event", { event: { type: "turn_start" } });
+		send("settled", { handback: latest, idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	});
+	await session.prompt("task");
+	assert.equal(receipt().state, "settled");
+	assert.deepEqual(handbacks, [latest]);
+});
+
 test("Windows: a late stop cannot target the retained Pi after the delegated turn", async t => {
 	const { session, prompts, receipt } = fixture(t, send => {
 		send("accepted", { operation: "prompt" });

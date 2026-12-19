@@ -151,8 +151,13 @@ test("Windows: the waiting native runner invalidates the old request immediately
 		child.emit("message_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "old" }] } });
 		child.emit("agent_settled", { aborted: false });
 		assert.equal((await child.control("handback")).ok, false);
+		let starts = 0;
+		const unsubscribe = session.subscribe(event => { if (event.type === "turn_start") starts++; });
+		child.emit("turn_start");
 		child.emit("message_end", { message: { role: "user", content: "replacement" } });
 		await child.channel.prepare("barrier2", "abort");
+		unsubscribe();
+		assert.equal(starts, 1, "the runner must observe the actual start of the replacement turn");
 		assert.equal(session.machineEvidence.receipt?.state, "accepted");
 		assert.equal(session.machineEvidence.receipt?.requestId, held.requestId);
 		assert.ok(session.hasQueuedMessages());
