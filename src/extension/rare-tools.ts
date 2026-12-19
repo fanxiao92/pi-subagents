@@ -92,9 +92,9 @@ const LANE: Family = {
 const WORKTREE: Family = {
 	name: "subagent_worktree",
 	feature: "lane-management",
-	description: "Clean up subagent git worktrees (cleanup: mode plan, then apply with repo and the reviewed planId) or discard a lane's worktree by handoffPath.",
-	actions: opActions("worktree.", ["cleanup", "discard"]),
-	properties: fields(["repo", "mode", "planId", "handoffPath", "cwd"], { mode: Type.Optional(Type.String({ enum: ["plan", "apply"] })), cwd }),
+	description: "Clean up subagent git worktrees (cleanup: mode plan, then apply with repo and the reviewed planId) or discard a lane's worktree by handoffPath. For taskWorktrees, integrate one authorized checkout at a time; release only a reviewed, merged checkout after writer and Tab exit.",
+	actions: opActions("worktree.", ["cleanup", "discard", "integrate", "release"]),
+	properties: fields(["repo", "mode", "planId", "handoffPath", "cwd", "checkout"], { mode: Type.Optional(Type.String({ enum: ["plan", "apply"] })), cwd }),
 };
 
 const AGENT_EDIT: Family = {

@@ -12,7 +12,7 @@ import packageJson from "../../../package.json" with { type: "json" };
 /** Where placed runs record their panes. */
 export function placedRunJournalDir(): string { return path.join(getAgentDir(), "pi-subagents", "herdr-run-journal"); }
 
-export interface PlacedBridgeManifest { socketPath: string; nativeSessionId: string; packageVersion: string; protocol: number }
+export interface PlacedBridgeManifest { socketPath: string; nativeSessionId: string; packageVersion: string; protocol: number; pid?: number }
 /** Prints `$1/manifest.json` when it is a regular file, never through a symlink. */
 export const PLACED_MANIFEST_READ_SCRIPT = 'p="$1/manifest.json"; test -f "$p" && test ! -L "$p" && cat "$p"';
 
@@ -28,7 +28,7 @@ export async function discoverPlacedBridgeManifest(access: PlacementMachineAcces
 					|| p.protocol !== HERDR_PI_PROTOCOL || p.packageVersion !== packageJson.version || p.windowsBridge !== 1 || typeof p.piVersion !== "string" || !p.piVersion || p.piVersion !== (await import("@earendil-works/pi-coding-agent")).VERSION
 					|| typeof p.pid !== "number") throw new Error("Windows Pi bridge identity or version mismatch.");
 				await verifyWindowsBridge(runId, p.socketPath, p.pid);
-				return { socketPath: p.socketPath, nativeSessionId: p.nativeSessionId, protocol: p.protocol, packageVersion: p.packageVersion };
+				return { socketPath: p.socketPath, nativeSessionId: p.nativeSessionId, protocol: p.protocol, packageVersion: p.packageVersion, pid: p.pid };
 			}
 			if (Date.now() >= deadline) throw new Error("Windows Pi bridge not confirmed. Check the retained Tab and extension version; do not redispatch.");
 			await new Promise((resolve) => setTimeout(resolve, 50));

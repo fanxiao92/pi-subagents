@@ -276,7 +276,7 @@ function runGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv): GitResult
 	};
 }
 
-function runGitChecked(cwd: string, args: string[]): string {
+export function runGitChecked(cwd: string, args: string[]): string {
 	const result = runGit(cwd, args);
 	if (result.status !== 0) {
 		const command = `git -C ${cwd} ${args.join(" ")}`;
@@ -1014,6 +1014,21 @@ export function isTaskWorktreeKey(key: unknown): key is string {
 	return typeof key === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(key) && encodeIndexSegment(key) === key;
 }
 
+export function assertTaskGitIdle(gitDir: string): void {
+	const busy = ["index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"];
+	if (busy.some(name => fs.lstatSync(path.join(gitDir, name), { throwIfNoEntry: false }))) {
+		throw new Error("Task worktree has a Git lock or operation in progress");
+	}
+}
+
+export function taskWorktreeLocation(repoRoot: string, spec: string, task: string, baseDir?: string, branchPrefix?: string) {
+	const root = normalizeComparableCwd(resolveWorktreeDedicatedRoot(baseDir, repoRoot));
+	const worktreePath = path.join(buildNativeProjectPath(root, repoRoot), spec, task);
+	assertTaskLocation(root, repoRoot, worktreePath);
+	const naming = buildWorktreeNaming({ runId: shortWorktreeHash(spec), index: 0, label: task, branchPrefix });
+	return { root, worktreePath, naming };
+}
+
 /** Explicit pre-launch allocation, independent of placement and ordinary worktree: true setup. */
 export async function acquireTaskWorktree(request: TaskWorktreeRequest) {
 	const input = { ...request };
@@ -1036,10 +1051,7 @@ export async function acquireTaskWorktree(request: TaskWorktreeRequest) {
 			const entry = await tx.gitChecked(repoRoot, ["ls-tree", "-d", "-z", baseCommit, "--", `:(literal)${cwdRelative.split(path.sep).join("/")}`]);
 			if (!entry.startsWith("040000 tree ")) throw new Error("Task cwd is not a directory in the verified base commit");
 		}
-		const root = normalizeComparableCwd(resolveWorktreeDedicatedRoot(input.baseDir, repoRoot));
-		const worktreePath = path.join(buildNativeProjectPath(root, repoRoot), spec, task);
-		assertTaskLocation(root, repoRoot, worktreePath);
-		const naming = buildWorktreeNaming({ runId: shortWorktreeHash(spec), index: 0, label: task, branchPrefix: input.branchPrefix });
+		const { root, worktreePath, naming } = taskWorktreeLocation(repoRoot, spec, task, input.baseDir, input.branchPrefix);
 		const commonDir = fs.realpathSync.native((await tx.gitChecked(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim());
 		const handoffPath = taskHandoffPath(commonDir, spec, task);
 		const reused = fs.existsSync(handoffPath);
@@ -1081,15 +1093,12 @@ export async function acquireTaskWorktree(request: TaskWorktreeRequest) {
 		if (head !== baseCommit || matches[0].head !== baseCommit) throw new Error("Task worktree HEAD differs from the verified base; commits preserved");
 		const status = await tx.gitChecked(worktreePath, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"]);
 		if (status) throw new Error("Task worktree is dirty; uncommitted, untracked or ignored files preserved");
-		const busy = ["index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
-		if (busy.some((name) => fs.lstatSync(path.join(gitDir, name), { throwIfNoEntry: false }))) {
-			throw new Error("Task worktree has a Git lock or operation in progress");
-		}
+		assertTaskGitIdle(gitDir);
 		tx.check();
-		const endWrite = claimTaskWorktree(commonDir, input, { cwd: repoRoot, baseCommit, worktrees: [worktree] }, reused);
+		const { endWrite, grant } = claimTaskWorktree(commonDir, input, { cwd: repoRoot, baseCommit, worktrees: [worktree] }, reused);
 		return {
 			repoRoot, baseCommit, branch: worktree.branch, worktreePath, cwd: worktree.agentCwd,
-			spec, task, parentSessionId, runId, handoffPath, reused, endWrite,
+			spec, task, parentSessionId, runId, handoffPath, reused, endWrite, grant,
 		};
 	}, { signal: input.signal }));
 }

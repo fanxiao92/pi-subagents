@@ -148,6 +148,11 @@ const SubagentParamProperties = {
 	handoffPath: Type.Optional(Type.String({ description: "Existing manifest for worktree/lane actions." })),
 	repo: Type.Optional(Type.String({ description: "Cleanup repo; apply requires it." })),
 	planId: Type.Optional(Type.String({ description: "Reviewed cleanup plan for apply." })),
+	checkout: Type.Optional(Type.Object({
+		spec: Type.String(), task: Type.String(), runId: Type.String(), baseCommit: Type.String(), commit: Type.String(),
+		integrationBranch: Type.String(), expectedHead: Type.String(), authorized: Type.Boolean(), requestId: Type.Optional(Type.String()),
+		createIntegration: Type.Optional(Type.Boolean()), policy: Type.Optional(Type.String({ enum: ["ff-only", "ff", "no-ff"] })),
+	}, { additionalProperties: false })),
 	laneId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Exact manifest run id for lane actions." })),
 	merge: Type.Optional(Type.Unsafe({ type: "object", additionalProperties: true, description: "lane.recordMerge evidence; read guide tool-reference." })),
 	supersession: Type.Optional(Type.Unsafe({ type: "object", additionalProperties: true, description: "lane.recordSupersession evidence; read guide tool-reference." })),

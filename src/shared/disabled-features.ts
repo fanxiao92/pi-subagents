@@ -23,8 +23,8 @@ export const SUBAGENT_FEATURES = {
 		params: ["mission", "missionUpdate", "missionStatus", "missionScope", "missionId", "runMode", "runStatus", "summary"],
 	},
 	"lane-management": {
-		actions: ["lane.status", "lane.recordMerge", "lane.recordSupersession", "worktree.discard", "worktree.cleanup"],
-		params: ["handoffPath", "laneId", "merge", "supersession", "repo", "planId"],
+		actions: ["lane.status", "lane.recordMerge", "lane.recordSupersession", "worktree.discard", "worktree.cleanup", "worktree.integrate", "worktree.release"],
+		params: ["handoffPath", "laneId", "merge", "supersession", "repo", "planId", "checkout"],
 	},
 	"spawn-budget-grants": { actions: ["grant-spawn-budget"], params: ["additional"] },
 	preflight: { actions: [], params: ["preflight"] },
