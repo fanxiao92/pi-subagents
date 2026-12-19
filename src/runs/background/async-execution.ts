@@ -2396,7 +2396,7 @@ export function executeAsyncSingle(
 				...(initialCompletionOwnerId ? { completionOwnerId: initialCompletionOwnerId } : {}),
 				completionOwnerProcess,
 				mode: "single",
-				...(params.windowsHerdr ? { herdrTab: { state: "launching" as const } } : {}),
+				...(params.windowsHerdr ? { herdrTab: { state: "launching" as const }, herdrParentSessionId: params.windowsHerdr.windowsParent?.sessionId } : {}),
 				...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
 				state: "running",
 				startedAt: initialStatusAt,

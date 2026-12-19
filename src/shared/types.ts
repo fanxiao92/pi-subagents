@@ -1996,6 +1996,9 @@ export interface ExternalProcessStatus {
 
 export interface AsyncStatus {
 	herdrTab?: HerdrTab;
+	/** Private Windows launch bindings. Public Tab handles are not an ownership proof. */
+	herdrParentSessionId?: string;
+	herdrBridgeRunId?: string;
 	/** Exact reference returned by successful current workflow receipt publication. */
 	workflowReceiptPath?: string;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;

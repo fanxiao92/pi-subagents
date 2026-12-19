@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SocketRpcClient } from "../../src/runs/shared/herdr-connection.ts";
 import { continuationFixture } from "../support/windows-herdr-continuation.ts";
+import { recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 
 // Opt in only. The two Pi CLIs, Herdr TUI server, tool calls and Git checkouts are real.
 // A loopback model supplies deterministic completions. No Pi events or results are injected.
@@ -37,10 +38,10 @@ function writersExited(log: string, background: boolean, children: number): bool
 	return [...expected.values()].every(count => count === 0);
 }
 
-const scenarios = ["foreground", "background", "wrong-channel", "interrupted", "lost-result", "idle-resume", "busy-follow-up"] as const;
+const scenarios = ["foreground", "background", "wrong-channel", "interrupted", "lost-result", "idle-resume", "busy-follow-up", ...recoveryCases] as const;
 for (const scenario of scenarios) for (const shell of scenario === "foreground" ? ["PowerShell", "Git Bash"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled }, async (t) => {
 	const continuation = scenario === "idle-resume" || scenario === "busy-follow-up";
-	const background = scenario === "background" || continuation, fault = scenario === "wrong-channel" || scenario === "interrupted";
+	const background = scenario === "background" || continuation || recoveryCases.some(name => name === scenario), fault = scenario === "wrong-channel" || scenario === "interrupted";
 	const herdr = executable("herdr.exe"), git = executable("git.exe");
 	assert.equal(execFileSync(herdr, ["--version"], { encoding: "utf8" }).trim(), "herdr 0.9.5");
 	const gitRoot = path.resolve(execFileSync(git, ["--exec-path"], { encoding: "utf8" }).trim(), "../../..");
@@ -79,7 +80,6 @@ if (${scenario === "wrong-channel"}) fs.writeFileSync(path.join(dir, 'manifest.j
 }), {flag:'wx'});
 process.exitCode = 7;`);
 	const interrupt = fault ? `if defined PI_SUBAGENTS_HERDR_BRIDGE (\r\n"${process.execPath}" "${stub}"\r\nexit /b 7\r\n)\r\n` : "";
-	fs.writeFileSync(path.join(bin, "pi.cmd"), `@echo off\r\n${interrupt}"${process.execPath}" "${cli}" --offline --no-approve --no-context-files %*\r\n`);
 	fs.writeFileSync(env.HERDR_CONFIG_PATH, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(terminal)}\nshell_mode = "non_login"\n[update]\nversion_check = false\nmanifest_check = false\n`);
 	for (const cwd of [parent, child]) execFileSync(git, ["init", "-q"], { cwd, env });
 	const proof = randomUUID(), followUp = randomUUID(), reply = path.join(root, "reply.txt");
@@ -91,12 +91,17 @@ process.exitCode = 7;`);
 	const observer = path.join(agent, "observer.ts"), observed = path.join(root, "observed.jsonl");
 	const readEvents = () => fs.existsSync(observed) ? fs.readFileSync(observed, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line)) : [];
 	const fixture = continuation ? continuationFixture(parent, child, scenario === "busy-follow-up", readEvents, until) : undefined;
-	fs.writeFileSync(observer, `import { appendFileSync } from 'node:fs';
+	const recovery = recoveryFixture(scenario, root, child, parent, proof, cli, readEvents, until);
+	fs.writeFileSync(path.join(bin, "pi.cmd"), recovery?.launch ?? `@echo off\r\n${interrupt}"${process.execPath}" "${cli}" --offline --no-approve --no-context-files %*\r\n`);
+	fs.writeFileSync(observer, `import { appendFileSync, existsSync } from 'node:fs';
 export default function(pi) {
   if (process.argv[1] !== ${JSON.stringify(cli)}) throw new Error('Wrong test Pi executable');
   const writer = (role, pid) => appendFileSync(${JSON.stringify(writers)}, role + ':' + pid + '\\n');
-  writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
+  const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
+  if (!globalThis.__recordedWriter) writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
+  globalThis.__recordedWriter = true;
   if (process.env.PI_SUBAGENTS_HERDR_BRIDGE) {
+    ${recovery?.childObserver ?? ""}
     pi.on('message_end', ({message}) => {
       if (message.role === 'assistant' && message.content.some(c => c.text === 'interactive ${followUp}')) appendFileSync(${JSON.stringify(reply)}, 'seen');
     });
@@ -107,13 +112,12 @@ export default function(pi) {
     });
     return;
   }
-  const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
-  ${fixture?.observer ?? ""}
+  ${recovery?.observer ?? fixture?.observer ?? ""}
   pi.events.on('task:subagent:lifecycle', ({id, status, herdrTab}) => record({id, status, herdrTab}));
   pi.events.on('subagent:async-started', ({id, pid, herdrTab}) => {
     writer('runner', pid);
     record({id, status: 'queued', herdrTab});
-    if (${continuation}) return;
+    if (${continuation || !!recovery}) return;
     let n = 0;
     const timer = setInterval(() => {
       const requestId = 'probe-' + (++n);
@@ -143,7 +147,9 @@ export default function(pi) {
 		const tool = isParent ? "subagent" : "read";
 		const args = isParent ? { agent: "tabcheck", task: "Read proof.txt once", cwd: child, async: background, options: { machine: "local", acceptance: false } } : { path: "proof.txt" };
 		let delta: object;
-		if (fixture) {
+		if (recovery) {
+			delta = await recovery.respond(isParent, messages);
+		} else if (fixture) {
 			delta = await fixture.respond(isParent, messages);
 		} else if (!isParent && last.role === "user" && JSON.stringify(last.content).includes(followUp)) {
 			delta = { content: `interactive ${followUp}` };
@@ -169,6 +175,7 @@ export default function(pi) {
 	const marker = fs.readFileSync(socket, "utf8");
 	assert.equal(marker.split(":")[0], String(server.pid));
 	t.after(async () => {
+		if (recovery && !t.passed) { server.unref(); return retain("unverified recovery; preserve isolated server"); }
 		if (fs.existsSync(socket) && fs.readFileSync(socket, "utf8") === marker && server.exitCode === null) {
 			execFileSync(herdr, ["--session", session, "server", "stop"], { cwd: parent, env, windowsHide: true });
 			await until(() => !fs.existsSync(socket) && (server.exitCode !== null || server.signalCode !== null), "isolated server shutdown");
@@ -225,6 +232,10 @@ export default function(pi) {
 	}, "named interactive parent Pi on the original terminal");
 	assert.equal(initial.focused_pane_id, pane);
 	await rpc.call("agent.prompt", { target: pane, text: fixture?.prompt ?? "Delegate one evidence check." });
+	if (recovery) {
+		await recovery.verify(t, initial, snapshot, owner, () => rpc.call("agent.prompt", { target: pane, text: "/reload" }));
+		return;
+	}
 	if (fixture) {
 		await fixture.verify(t);
 		const after = await snapshot();

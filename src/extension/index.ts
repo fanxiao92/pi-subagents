@@ -356,6 +356,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	const completionNotifier = registerSubagentNotify(wakingPi, state, {
 		batchConfig: config.completionBatch,
+		asyncDirRoot: DIRS.async,
+		onUnverifiedTab: () => reportSessionWarning(state, "Pending Windows Herdr notice could not be verified. Check the original run and Tab; do not redispatch."),
 		ownership: resultDeliveryOwnership,
 	});
 	// Ended async runs whose result has not reached the notifier yet.
@@ -484,6 +486,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		10 * 60 * 1000,
 		{
 			notifier: completionNotifier,
+			asyncDirRoot: DIRS.async,
 			ownership: resultDeliveryOwnership,
 			onResultDelivered: (runId) => {
 				owedResultRunIds.delete(runId);

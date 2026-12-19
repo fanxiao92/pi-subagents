@@ -149,7 +149,7 @@ export function windowsBridgePath(dir: string, runId: string): string {
 	return `\\\\.\\pipe\\${owner.pipe}`;
 }
 
-export function readWindowsRecord(dir: string, file: "owner.json" | "manifest.json" | "launch.json"): Record<string, unknown> {
+export function readWindowsRecord(dir: string, file: "owner.json" | "manifest.json" | "launch.json" | "receipt.json"): Record<string, unknown> {
 	const record = path.join(dir, file), stat = fs.lstatSync(record);
 	if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 64 * 1024 || fs.realpathSync.native(dir).toLowerCase() !== dir.toLowerCase()) throw new Error("Unsafe Windows bridge record.");
 	return JSON.parse(fs.readFileSync(record, "utf8"));
