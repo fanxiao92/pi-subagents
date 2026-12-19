@@ -148,6 +148,47 @@ describe("Windows Herdr native dispatch", { skip: process.platform !== "win32" }
 		assert.deepEqual(calls, ["session.snapshot"]);
 	});
 
+	it("refuses colliding Windows checkout keys before either parallel task reaches placement", async () => {
+		insideHerdr();
+		await withServer({ error: { message: "unexpected probe" } }, async () => {
+			const result = await dispatchFixture().executePublic("parallel-conflict", {
+				workflow: "parallel", args: { tasks: [{ agent: "worker", task: "first" }, { agent: "worker", task: "second" }] },
+				async: false, machine: "local", taskWorktrees: { spec: "spec-1", baseCommit: "a".repeat(40), keys: ["api", "API"] },
+			}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+			assert.equal(result.isError, true);
+			assert.match(result.content[0]?.text ?? "", /taskWorktrees.*distinct/i);
+			assert.equal(mockPi.callCount(), 0);
+		}, false);
+	});
+
+	it("rejects an unsafe second checkout key before opening the first grant or contacting the host", async () => {
+		insideHerdr();
+		await withServer({ error: { message: "unexpected probe" } }, async () => {
+			for (const key of ["../ui", "CON", "ui.name"]) {
+				const result = await dispatchFixture().executePublic("parallel-invalid", {
+					workflow: "parallel", args: { tasks: [{ agent: "worker", task: "first" }, { agent: "worker", task: "second" }] },
+					async: false, machine: "local", taskWorktrees: { spec: "spec-1", baseCommit: "a".repeat(40), keys: ["api", key] },
+				}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+				assert.equal(result.isError, true);
+				assert.match(result.content[0]?.text ?? "", /taskWorktrees.*key/i);
+				assert.equal(mockPi.callCount(), 0);
+			}
+		}, false);
+	});
+
+	it("never drops explicit task isolation or combines it with native managed worktrees", async () => {
+		const tasks = [{ agent: "worker", task: "first" }, { agent: "worker", task: "second" }];
+		const taskWorktrees = { spec: "s1", baseCommit: "a".repeat(40), keys: ["api", "ui"] };
+		for (const overrides of [{ machine: undefined }, { worktree: true }, { args: { tasks: [{ ...tasks[0], cwd: tempDir }, tasks[1]] } }, { args: { tasks: tasks.slice(1) } }, { reuseFrom: "old" }]) {
+			const result = await dispatchFixture().executePublic("parallel-refusal", {
+				workflow: "parallel", args: { tasks }, async: false, machine: "local", taskWorktrees, ...overrides,
+			}, new AbortController().signal, undefined, makeMinimalCtx(tempDir));
+			assert.equal(result.isError, true);
+			assert.match(result.content[0]?.text ?? "", /taskWorktrees/u);
+			assert.equal(mockPi.callCount(), 0);
+		}
+	});
+
 	it("asks for the missing Herdr TUI host instead of starting a background substitute", async () => {
 		await refuse(/start Pi inside a Herdr TUI pane/iu, { async: true });
 	});

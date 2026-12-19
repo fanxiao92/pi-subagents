@@ -26,7 +26,7 @@ export const ASYNC_STATUS_SNAPSHOT_WIDGET_PREFIX = "PI_SUBAGENT_ASYNC_JSON:";
 
 export { buildAsyncStatusSnapshot };
 
-export function asyncStatusSnapshotJobsForState(state: SubagentState | undefined, sessionId: string | null | undefined): AsyncJobState[] {
+export function asyncStatusSnapshotJobsForState(state: SubagentState | undefined, sessionId: string | null | undefined, parentPiSessionId = state?.supervisorOwnerSessionId): AsyncJobState[] {
 	if (!state || !sessionId || state.currentSessionId !== sessionId) return [];
 	const owners = ownerSessionIds(sessionId);
 	const jobs = new Map<string, AsyncJobState>();
@@ -36,11 +36,17 @@ export function asyncStatusSnapshotJobsForState(state: SubagentState | undefined
 	for (const job of state.fleetJobs?.values() ?? []) {
 		if (owners.has(job.sessionId) && !jobs.has(job.asyncId)) jobs.set(job.asyncId, job);
 	}
+	// Only the manager that recovered the wake may advertise it. No disk reads on status.
+	for (const recovered of state.recoveredTabRuns?.values() ?? []) {
+		if (recovered.parentId !== parentPiSessionId || recovered.parentId !== state.supervisorOwnerSessionId || recovered.ownerId !== state.completionOwnerId
+			|| recovered.jobs.some(job => job.sessionId !== sessionId || jobs.has(job.asyncId))) continue;
+		for (const job of recovered.jobs) jobs.set(job.asyncId, job);
+	}
 	return [...jobs.values()];
 }
 
-export function buildAsyncStatusSnapshotForState(state: SubagentState | undefined, sessionId: string | null | undefined, options: AsyncStatusSnapshotOptions = {}): AsyncStatusSnapshot {
-	return buildAsyncStatusSnapshot(asyncStatusSnapshotJobsForState(state, sessionId), options);
+export function buildAsyncStatusSnapshotForState(state: SubagentState | undefined, sessionId: string | null | undefined, options: AsyncStatusSnapshotOptions & { parentPiSessionId?: string | null } = {}): AsyncStatusSnapshot {
+	return buildAsyncStatusSnapshot(asyncStatusSnapshotJobsForState(state, sessionId, options.parentPiSessionId), options);
 }
 
 export function encodeAsyncStatusSnapshotWidget(jobs: Iterable<AsyncJobState>, options: AsyncStatusSnapshotOptions = {}): string[] {

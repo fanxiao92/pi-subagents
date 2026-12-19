@@ -1860,6 +1860,8 @@ export interface HerdrLocalMachineReference {
 	socket: string;
 	/** Private launch proof captured in the parent, including for a detached runner. */
 	windowsParent?: { marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null };
+	/** Parallel writer: the bridge must observe the reserved branch at this base before receiving a prompt. */
+	taskCheckout?: { branch: string; baseCommit: string };
 	session?: string;
 	cwd: string;
 }
@@ -2102,6 +2104,8 @@ export interface AsyncStatus {
 		provider?: ManagedWorktreeProvider;
 		/** Display-only naming evidence copied at launch; handoff remains authoritative. */
 		naming?: WorktreeNaming;
+		/** Display-only native Tab reservation. Unlike runId, this does not prove dispatch. */
+		herdrLaunchRunId?: string;
 		/** Child run identity for workflow capacity reconciliation. */
 		runId?: string;
 		/** True only when this workflow child owns a detached async runner. */
@@ -2193,6 +2197,8 @@ export type AsyncJobStep = Omit<NonNullable<AsyncStatus["steps"]>[number], "time
 
 export interface AsyncJobState {
 	herdrTab?: HerdrTab;
+	/** A checkout coordinator has Tab ownership rules but no pane of its own. */
+	herdrWorkflow?: true;
 	asyncId: string;
 	asyncDir: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2489,6 +2495,8 @@ export interface SubagentState {
 	asyncJobs: Map<string, AsyncJobState>;
 	/** Current-session active and recent async runs for the native fleet inspector. */
 	fleetJobs?: Map<string, AsyncJobState>;
+	/** Terminal observations for status only, never Fleet actions or live job tracking. */
+	recoveredTabRuns?: Map<string, { parentId: string; ownerId: string; jobs: readonly AsyncJobState[] }>;
 	/** Suppress dynamic status widgets while the fleet overlay owns the viewport. */
 	fleetInspectorOpen?: boolean;
 	/** Temporarily suppress dynamic widgets while Pi compacts the session. */

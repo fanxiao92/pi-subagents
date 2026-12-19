@@ -117,6 +117,36 @@ describe("async status projection", () => {
 		assert.doesNotMatch(JSON.stringify(snapshot), /secret-task|private-path/u);
 	});
 
+	it("identifies parallel Tab reservations before runners exist without attributing them to a replacement", () => {
+		const reserved = "313c4a31-ae2b-489b-bdec-626eeddf0f5d";
+		const snapshot = projectAsyncStatusSnapshot([job({ asyncId: "workflow", mode: "workflow", status: "running", steps: [
+			{ workflowKey: "task-1", agent: "worker", status: "running", herdrLaunchRunId: reserved },
+			{ workflowKey: "task-2", agent: "worker", status: "running", runId: "other", herdrLaunchRunId: reserved },
+			{ workflowKey: "task-3", agent: "worker", status: "running", herdrLaunchRunId: "private-path" },
+			{ workflowKey: "task-4", agent: "worker", status: "failed", herdrLaunchRunId: reserved },
+		] })]);
+		const children = snapshot.runs[0]?.children ?? [];
+		assert.deepEqual(children.filter(step => step.herdrTab).map(step => [step.id, step.runId, step.herdrTab]), [["task-1", reserved, { state: "launching" }]]);
+		assert.equal(children[3]?.runId, undefined, "a rejected reservation did not dispatch a run");
+		assert.doesNotMatch(JSON.stringify(snapshot), /private-path/u);
+	});
+
+	it("never attaches a different run to a reserved parallel step by workflow key alone", () => {
+		const reserved = "313c4a31-ae2b-489b-bdec-626eeddf0f5d";
+		const parent = job({ asyncId: "batch", mode: "workflow", status: "running", steps: [
+			{ workflowKey: "task-1", agent: "worker", status: "running", herdrLaunchRunId: reserved },
+		] });
+		const foreign = job({ asyncId: "foreign", parentWorkflowRunId: "batch", workflowKey: "task-1", status: "complete" });
+		const child = job({ asyncId: reserved, parentWorkflowRunId: "batch", status: "running", herdrTab: { state: "launching" } });
+		for (const jobs of [[parent, foreign], [parent, foreign, child]]) {
+			const children = projectAsyncStatusSnapshot(jobs).runs[0]?.children;
+			assert.equal(children?.length, 2);
+			assert.equal(children[0]?.runId, reserved);
+			assert.equal(children[0]?.herdrTab?.state, "launching");
+			assert.equal(children[1]?.id, "foreign");
+		}
+	});
+
 	it("retains the native Tab in Herdr workspace wJ without exposing restored private fields", () => {
 		const attached = { state: "attached" as const, workspaceId: "wJ", tabId: "wJ:t5", paneId: "wJ:p5", terminalId: "term_662e8c241fd4a2" };
 		const restored = { ...attached, task: "secret-task", path: "private-path" };

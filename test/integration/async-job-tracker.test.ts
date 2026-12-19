@@ -660,6 +660,26 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		}
 	});
 
+	it("a reserved checkout workflow belongs to its original Pi, not a fork or successor", t => {
+		const root = createTempDir("pi-tab-workflow-");
+		t.after(() => removeTempDir(root));
+		const sessionId = path.join(root, "parent.jsonl"), next = path.join(root, "next.jsonl"), runId = "run-batch";
+		recordSessionReplacement(next, sessionId);
+		const dir = path.join(root, runId);
+		fs.mkdirSync(dir);
+		const status = { runId, sessionId, state: "running", mode: "workflow", pid: process.pid, startedAt: Date.now(), lastUpdate: Date.now(),
+			steps: [{ agent: "worker", workflowKey: "task-1", status: "running", herdrLaunchRunId: "child" }], completionOwnerId: "owner" };
+		updateActiveRunIndex(dir, "running");
+		for (const [file, uuid, recorded] of [[next, "other", "original"], [sessionId, "fork", "original"], [sessionId, "original", undefined], [sessionId, "original", "original"]] as const) {
+			fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify({ ...status, herdrParentSessionId: recorded }));
+			const state = { ...createState(), currentSessionId: file, supervisorOwnerSessionId: uuid, completionOwnerId: "owner" };
+			const tracker = createTracker(createEventRecorder().pi, state, root, { kill: () => true });
+			tracker.restoreActiveJobs();
+			assert.equal(state.asyncJobs.has(runId), uuid === recorded, `${uuid}:${recorded}`);
+			tracker.resetJobs();
+		}
+	});
+
 	it("late Tab lifecycle hints cannot replace restored progress, redirect its directory or schedule cleanup", t => {
 		const root = createTempDir("pi-tab-hints-");
 		t.after(() => removeTempDir(root));
@@ -683,6 +703,33 @@ describe("async job tracker", { skip: !available ? "pi packages not available" :
 		assert.equal(state.asyncJobs.size, 0);
 		tracker.handleStarted({ ...hint, asyncDir });
 		assert.equal(state.asyncJobs.size, 1);
+	});
+
+	it("a restored checkout coordinator ignores late hints and a replaced parent without becoming a Tab", t => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		const root = createTempDir("pi-checkout-hints-");
+		t.after(() => removeTempDir(root));
+		const sessionId = path.join(root, "parent.jsonl"), id = "run-batch", asyncDir = path.join(root, id);
+		fs.mkdirSync(asyncDir);
+		const file = path.join(asyncDir, "status.json");
+		const status = { runId: id, sessionId, state: "running", mode: "workflow", pid: process.pid, startedAt: Date.now(), lastUpdate: Date.now(),
+			steps: [{ agent: "worker", status: "running", workflowKey: "task-1", herdrLaunchRunId: "child" }], herdrParentSessionId: "original", completionOwnerId: "owner" };
+		fs.writeFileSync(file, JSON.stringify(status));
+		updateActiveRunIndex(asyncDir, "running");
+		const state = { ...createState(), currentSessionId: sessionId, supervisorOwnerSessionId: "original", completionOwnerId: "owner" };
+		const tracker = createTracker(createEventRecorder().pi, state, root, { kill: () => true });
+		tracker.restoreActiveJobs();
+		const hint = { id, mode: "workflow", sessionId, asyncDir: path.join(root, "stale"), completionOwnerId: "owner" };
+		tracker.handleStarted(hint);
+		assert.equal(state.asyncJobs.get(id)?.asyncDir, asyncDir);
+		assert.equal(state.asyncJobs.get(id)?.herdrTab, undefined);
+		for (const owner of ["replacement", "original"]) {
+			fs.writeFileSync(file, JSON.stringify({ ...status, state: "complete", herdrParentSessionId: owner }));
+			tracker.handleComplete({ ...hint, success: true });
+			t.mock.timers.tick(25);
+			assert.equal(state.asyncJobs.get(id)?.status, owner === "original" ? "complete" : "running");
+			assert.equal(state.cleanupTimers.has(id), owner === "original");
+		}
 	});
 
 	it("a replaced status after Tab recovery cannot settle the original job or arm cleanup", t => {

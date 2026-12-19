@@ -6,14 +6,21 @@ import type { TestContext } from "node:test";
 import type { SubagentNotifyDetails } from "../../src/runs/background/notify.ts";
 
 export const recoveryCases = ["lost-acceptance", "running-reload", "offline-result"] as const;
-type Observation = { status: string; id?: string; parent?: string; child?: string; pid?: number; runs?: SubagentNotifyDetails[] };
+type Observation = { status: string; id?: string; parent?: string; child?: string; pid?: number; runs?: SubagentNotifyDetails[]; agents?: Agent[]; tab?: { workspaceId: string; tabId: string; paneId: string; terminalId: string } };
 type Agent = { pane_id: string; terminal_id: string; workspace_id: string; tab_id: string; name?: string; agent_session?: object };
 type Snapshot = { focused_pane_id: string; agents: Agent[]; tabs: { tab_id: string }[] };
+
+export function hostRecheckedPair(trace: Observation[], pid: number | undefined, since = 0) {
+	if (!pid) return false;
+	const bind = trace.findLastIndex(e => e.status === "host-bind" && e.pid === pid);
+	const ack = trace.findLastIndex(e => e.status === "host-ack" && e.pid === pid);
+	return bind >= 0 && ack > bind && ack >= since && trace.findLastIndex(e => e.status === "host-pair" && e.pid === pid) > ack;
+}
 
 /** The only fault injection is a lost transport or the isolated parent exiting.
  * No task, acceptance, result or completion event is synthesized by this fixture. */
 export function recoveryFixture(scenario: string, root: string, child: string, parent: string, proof: string, cli: string,
-	events: () => Observation[], until: (read: () => boolean, what: string) => Promise<boolean>) {
+	events: () => Observation[], until: (read: () => boolean, what: string) => Promise<boolean>, withHost = false) {
 	if (!recoveryCases.some(name => name === scenario)) return;
 	const offline = scenario === "offline-result", reload = scenario === "running-reload";
 	const id = randomUUID(), trace = path.join(root, "transport.jsonl"), preload = path.join(root, "bin", "disconnect.cjs");
@@ -22,7 +29,48 @@ export function recoveryFixture(scenario: string, root: string, child: string, p
 	fs.writeFileSync(preload, `const fs = require('node:fs'), net = require('node:net');
 const child = !!process.env.PI_SUBAGENTS_HERDR_BRIDGE;
 const runner = process.argv.some(a => /subagent-runner-bootstrap\\.[cm]?[jt]s$/.test(a));
-const record = status => fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify({status, pid:process.pid})+'\\n');
+const record = (status, agents) => fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify({status, pid:process.pid, agents})+'\\n');
+if (${withHost} && !child && !runner) {
+  // Observe only the isolated host's own requests and replies. Never inject a reply or a Pi event.
+  const write = net.Socket.prototype.write;
+  let dropped = false;
+  net.Socket.prototype.write = function(data, ...args) {
+    if (typeof data === 'string' && data.startsWith('{"id":"pi-view:')) {
+      const request = JSON.parse(data);
+      let raw = '';
+      const reply = chunk => {
+        raw += chunk;
+        const end = raw.indexOf('\\n');
+        if (end < 0) return;
+        this.off('data', reply);
+        const response = JSON.parse(raw.slice(0, end));
+        if (response.id !== request.id || response.error) return;
+        if (request.method === 'events.subscribe' && response.result?.type === 'subscription_started') {
+          record('host-ack');
+          if (${reload} && !dropped) {
+            const file = ${JSON.stringify(cut)};
+            const disconnect = () => {
+              if (dropped || !fs.existsSync(file)) return;
+              dropped = true;
+              fs.unwatchFile(file, disconnect);
+              record('cut-host');
+              this.destroy();
+            };
+            fs.watchFile(file, {interval:50, persistent:false}, disconnect);
+            this.once('close', () => fs.unwatchFile(file, disconnect));
+          }
+        }
+        if (request.method === 'session.snapshot' && response.result?.type === 'session_snapshot') {
+          const agents = response.result.snapshot.agents.filter(a => a.agent === 'pi' && a.agent_session);
+          if (agents.length === 2) record('host-pair', agents.map(({workspace_id, tab_id, pane_id, terminal_id, agent_session}) =>
+            ({workspace_id, tab_id, pane_id, terminal_id, agent_session})));
+        }
+      };
+      this.on('data', reply);
+    }
+    return write.call(this, data, ...args);
+  };
+}
 if (child || runner) {
   const write = net.Socket.prototype.write;
   let dropped = false;
@@ -75,7 +123,23 @@ if (child || runner) {
 		launch,
 		childObserver: `pi.on('session_start', (_, ctx) => record({status:'child', child:ctx.sessionManager.getSessionId(), pid:process.pid}));`,
 		observer: `
-  pi.on('session_start', (event, ctx) => record({status:'bind', parent:ctx.sessionManager.getSessionId(), reason:event.reason, pid:process.pid}));
+  const hostTrace = value => appendFileSync(${JSON.stringify(trace)}, JSON.stringify({...value, pid:process.pid}) + '\\n');
+  pi.on('session_start', (event, ctx) => {
+    const parent = ctx.sessionManager.getSessionId();
+    record({status:'bind', parent, reason:event.reason, pid:process.pid});
+    if (${withHost}) hostTrace({status:'host-bind', parent});
+  });
+  // Observe the host's real status reply without issuing an extra query or refreshing the host.
+  if (${withHost && offline}) pi.events.on('subagents:rpc:v1:request', ({method, requestId}) => {
+    if (method !== 'status' || requestId.startsWith('probe-')) return;
+    const off = pi.events.on('subagents:rpc:v1:reply:' + requestId, reply => {
+      off();
+      if (!reply.success || reply.requestId !== requestId || reply.method !== 'status') return;
+      for (const run of reply.data?.asyncSnapshot?.runs ?? []) {
+        if (run.state === 'complete' && run.herdrTab?.state === 'attached') hostTrace({status:'host-complete', id:run.id, tab:run.herdrTab});
+      }
+    });
+  });
   pi.on('agent_settled', (_, ctx) => { if (ctx.isIdle() && !ctx.hasPendingMessages()) record({status:'idle'}); });
   pi.on('tool_execution_end', e => {
     if (e.isError) record({status:'error'});
@@ -124,7 +188,8 @@ if (child || runner) {
 		},
 		async verify(t: TestContext, initial: Snapshot, snapshot: () => Promise<Snapshot>, owner: Agent, reloadParent: () => Promise<unknown>) {
 			try {
-				await until(() => { check(); return waiting && (offline ? busy : observe("idle").length > 0); }, "real child read and parent state");
+				const hostReady = (since = 0) => !withHost || hostRecheckedPair(transports(), observe("bind").at(-1)?.pid, since);
+				await until(() => { check(); return waiting && (offline ? busy : observe("idle").length > 0) && hostReady(); }, "real child read and parent state");
 				const active = await snapshot();
 				const original = active.agents.find(a => a.name?.startsWith("pi-") && a.workspace_id === owner.workspace_id);
 				assert.ok(original?.agent_session);
@@ -133,20 +198,52 @@ if (child || runner) {
 				if (reload) {
 					assert.ok(transports().some(e => e.status === "subscribe"));
 					fs.writeFileSync(cut, "once", { flag: "wx" });
-					await until(() => { check(); return transports().filter(e => e.status === "subscribe").length === 2; }, "renewed Herdr subscription");
+					await until(() => {
+						check();
+						const trace = transports(), lost = trace.findIndex(e => e.status === "cut-host");
+						return trace.filter(e => e.status === "subscribe").length === 2 && (!withHost || (lost >= 0 && hostReady(lost + 1)));
+					}, "renewed Herdr subscription");
 					assert.deepEqual(active.agents.find(a => a.pane_id === owner.pane_id)?.agent_session, owner.agent_session);
+					const beforeReload = transports().length;
 					await reloadParent();
-					await until(() => { check(); return observe("bind").length === 2; }, "parent extension reload");
+					await until(() => { check(); return observe("bind").length === 2 && hostReady(beforeReload); }, "parent extension reload");
 				}
 				gate.resolve();
-				await until(() => { check(); return observe("processed").length > 0 && events().at(-1)?.status === "idle"; }, "automatic parent action after recovery");
+				await until(() => {
+					check();
+					if (!observe("processed").length || events().at(-1)?.status !== "idle") return false;
+					if (!withHost || !offline) return true;
+					const pid = observe("bind")[1]?.pid, trace = transports();
+					return hostRecheckedPair(trace, pid) && trace.some(e => e.pid === pid && e.status === "host-complete" && e.id === observe("queued")[0]?.id);
+				}, "automatic parent action and host recheck after recovery");
 				const after = await snapshot(), bindings = observe("bind"), notices = observe("notice"), runs = notices.flatMap(event => event.runs ?? []);
-				const sequence = transports().map(e => e.status);
+				const trace = transports(), sequence = trace.map(e => e.status);
+				if (withHost) {
+					assert.equal(sequence.filter(s => s === "cut-host").length, reload ? 1 : 0);
+					assert.deepEqual(trace.filter(e => e.status === "host-bind").map(e => [e.pid, e.parent]), bindings.map(b => [b.pid, b.parent]));
+					for (const b of bindings) assert.ok(hostRecheckedPair(trace, b.pid));
+					if (offline) {
+						const final = bindings[1]!.pid;
+						const completed = trace.slice(trace.findLastIndex(e => e.status === "host-bind") + 1)
+							.filter(e => e.status === "host-complete" && e.pid === final && e.id === observe("queued")[0]!.id);
+						assert.ok(completed.length > 0);
+						for (const { tab } of completed) assert.deepEqual([tab?.workspaceId, tab?.tabId, tab?.paneId, tab?.terminalId],
+							[original.workspace_id, original.tab_id, original.pane_id, original.terminal_id]);
+					}
+					for (const event of trace.filter(e => e.status === "host-pair")) {
+						assert.ok(bindings.some(b => b.pid === event.pid));
+						for (const agent of [owner, original]) {
+							const observed = event.agents?.find(a => a.pane_id === agent.pane_id);
+							for (const key of ["workspace_id", "tab_id", "terminal_id", "agent_session"] as const) assert.deepEqual(observed?.[key], agent[key]);
+						}
+					}
+				}
 				assert.deepEqual([delegated, reads, processed, observe("processed").length, observe("queued").length, notices.length, runs.length], [1, 1, 1, 1, 1, 1, 1]);
 				assert.equal(bindings.length, offline || reload ? 2 : 1);
 				assert.ok(bindings.every(b => b.parent === id));
 				assert.equal(notices[0]!.parent, id);
 				assert.equal(notices[0]!.pid, bindings.at(-1)!.pid);
+				assert.equal(observe("processed")[0]!.pid, bindings.at(-1)!.pid);
 				assert.equal(new Set(bindings.map(b => b.pid)).size, offline ? 2 : 1);
 				assert.equal(observe("child").length, 1);
 				const receipt = runs[0]!.nativeMachine?.receipt;
@@ -167,7 +264,7 @@ if (child || runner) {
 					assert.equal(sequence.filter(e => e === "subscribe").length, 2);
 					assert.ok(sequence.lastIndexOf("snapshot") > sequence.lastIndexOf("subscribe"));
 				}
-				t.diagnostic(`${scenario}: ${JSON.stringify(receipt)}; parent processes=${bindings.map(b => b.pid)}; child=${observe("child")[0]!.pid}; ${original.workspace_id}/${original.tab_id}/${original.pane_id}/${original.terminal_id}; dispatch=1 read=1 handled=1 retained=1; ${sequence.join(" ")}`);
+				t.diagnostic(`${scenario}: ${JSON.stringify(receipt)}; parent processes=${bindings.map(b => b.pid)}; child=${observe("child")[0]!.pid}; ${original.workspace_id}/${original.tab_id}/${original.pane_id}/${original.terminal_id}; dispatch=1 read=1 notices=1 handled=1 retained=1; ${trace.map(e => `${e.status}:${e.pid}`).join(" ")}`);
 			} finally { gate.resolve(); }
 		},
 	};

@@ -765,6 +765,9 @@ async function handleRequest(
 	if (request.method === "status") {
 		const statusParams = normalizeStatusParams(request.params);
 		let sessionId: string | undefined;
+		// The session file can stay the same while the active Pi UUID changes.
+		const snapshot = () => buildAsyncStatusSnapshotForState(options.state, sessionId, options.state?.recoveredTabRuns?.size
+			? { parentPiSessionId: ctx.sessionManager.getSessionId() ?? null } : undefined);
 		if (!hasStatusTarget(statusParams)) {
 			try {
 				sessionId = resolveCurrentSessionId(ctx.sessionManager);
@@ -773,7 +776,7 @@ async function handleRequest(
 			}
 			if (canUseInMemoryStatus(options.state, sessionId)) {
 				const fleet = buildFleetStatus(options.state, fleetKeys, sessionId);
-				const asyncSnapshot = buildAsyncStatusSnapshotForState(options.state, sessionId);
+				const asyncSnapshot = snapshot();
 				return {
 					text: inMemoryStatusSummary(fleet),
 					details: { mode: "management", results: [] },
@@ -797,7 +800,7 @@ async function handleRequest(
 				fleetKeys,
 				sessionId,
 			),
-			asyncSnapshot: buildAsyncStatusSnapshotForState(options.state, sessionId),
+			asyncSnapshot: snapshot(),
 		};
 	}
 	if (request.method === "steer") {

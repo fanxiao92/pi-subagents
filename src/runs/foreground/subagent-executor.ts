@@ -163,6 +163,8 @@ import { deepFreezeWorkflowArgs, normalizeWorkflowArgs, resolveStructuredWorkflo
 import { writeWorkflowLaunchRecord, type WorkflowLaunch, type WorkflowLaunchRecord } from "../../workflows/workflow-launch-record.ts";
 import { agentDefinitionDigest, stableJsonDigest } from "../../shared/launch-contract.ts";
 import {
+	acquireTaskWorktree,
+	isTaskWorktreeKey,
 	cleanupWorktrees,
 	createWorktrees,
 	preflightWorktreeSource,
@@ -361,6 +363,7 @@ export interface SubagentParamsLike {
 	preflight?: import("../../shared/types.ts").WorkflowPreflight;
 	chatProgress?: "auto" | "off" | "live-card";
 	isolation?: "none" | "worktree";
+	taskWorktrees?: { spec: string; baseCommit: string; keys: string[] };
 	step?: ChainStep;
 	/** Internal workflow ownership metadata; not part of the public schema. */
 	workflowParentRunId?: string;
@@ -581,7 +584,7 @@ function workflowChildLaunchArgs(workflowRunId: string, key: string, request: Su
 	const ctxAgent = request.machine === undefined ? findAgent(ctxCwd) : undefined;
 	const placed = request.machine !== undefined || ctxAgent?.machine !== undefined;
 	const runCwd = resolveRequestedCwd(ctxCwd, request.cwd);
-	const cwd = resume === undefined && !placed ? runCwd : undefined;
+	const cwd = taskCheckouts.get(request)?.cwd ?? (resume === undefined && !placed ? runCwd : undefined);
 	// Mirrors applySingleAgentLaunchDefaults: the agent's defaultAcceptance applies only to a fresh launch with no
 	// acceptance (gate is already acceptance here). A resume's retained commands were in the call that first launched it.
 	const acceptanceInput = request.acceptance !== undefined || resume !== undefined
@@ -3754,6 +3757,7 @@ function importWorkflowAwaitedChildResult(
 		...(completed.timedOut ? { timedOut: true } : {}),
 		...(completed.stopped ? { stopped: true } : {}),
 		...(completed.sessionFile ? { sessionFile: completed.sessionFile } : {}),
+		...(completed.nativeMachine ? { nativeMachine: completed.nativeMachine } : {}),
 		...(completed.model ? { model: completed.model } : {}),
 		...(completed.requestedModel ? { requestedModel: completed.requestedModel } : {}),
 		...(completed.contextOverflow ? { contextOverflow: true } : {}),
@@ -5074,6 +5078,22 @@ function workflowChildResult(
 	const resolvedAgents = [...new Set(result.details.results.map((child) => child.agent).filter((agent): agent is string => Boolean(agent)))];
 	const resolvedContexts = [...new Set(result.details.results.map((child) => child.context).filter((context): context is "fresh" | "fork" => context === "fresh" || context === "fork"))];
 	const runId = result.details.runId ?? result.details.asyncId;
+	const checkout = taskCheckouts.get(childParams);
+	if (checkout && ok) {
+		const single = result.details.results.length === 1 ? result.details.results[0] : undefined;
+		const machine = single?.nativeMachine;
+		const receipt = machine?.receipt, initial = machine?.initialGit, final = machine?.finalGit;
+		if ((single?.runId !== undefined && single.runId !== checkout.runId) || (single?.workflowKey !== undefined && single.workflowKey !== key)
+			|| machine?.provider !== "herdr" || machine.machineId !== "local" || runId !== checkout.runId
+			|| receipt?.runId !== runId || receipt.parentSessionId !== checkout.parentSessionId || receipt.state !== "settled" || receipt.acceptanceObserved !== true
+			|| typeof receipt.requestId !== "string" || !receipt.requestId.trim() || typeof receipt.nativeSessionId !== "string" || !receipt.nativeSessionId.trim() || receipt.nativeSessionId === checkout.parentSessionId
+			|| initial?.head !== checkout.baseCommit || initial.branch !== checkout.branch || initial.dirty !== false
+			|| final?.branch !== checkout.branch || final.head?.length !== checkout.baseCommit.length || !/^[a-f0-9]+$/u.test(final.head)) {
+			return { key, runId: checkout.runId, ok: false, output: "", artifactPaths: [...artifactPaths], error: "Task checkout or receipt identity mismatch. Inspect the retained Tab and branch; do not redispatch." };
+		}
+		// Keep native evidence separate from model output, even if the workflow truncates it or a sibling fails.
+		checkout.evidence.push(`Checkout ${checkout.spec}/${checkout.task}: ${key} ${runId} ${receipt.nativeSessionId} ${checkout.branch}@${final.head}`);
+	}
 	let resumability: WorkflowScriptChildResult["resumability"];
 	if (!runId || !resumeState) {
 		resumability = { state: "not-resumable", reason: runId ? "resumability was not inspected" : "child produced no run id" };
@@ -5132,11 +5152,13 @@ function workflowChildResult(
 	};
 }
 
-function workflowChildAccountingFields(child: WorkflowScriptChildResult): { usage?: Usage; sessionFile?: string; recovery?: import("../../shared/types.ts").AcceptanceRecoveryMetadata } {
+function workflowChildAccountingFields(child: WorkflowScriptChildResult): { usage?: Usage; sessionFile?: string; nativeMachine?: SingleResult["nativeMachine"]; recovery?: import("../../shared/types.ts").AcceptanceRecoveryMetadata } {
 	if (!child.results?.length) return {};
 	const usage = sumResultsUsage(child.results);
 	const sessionFile = child.results.find((result) => result.sessionFile)?.sessionFile;
+	const machine = child.results.length === 1 ? child.results[0]?.nativeMachine : undefined;
 	return {
+		...(machine?.receipt ? { nativeMachine: machine } : {}),
 		...(usage.input !== 0 || usage.output !== 0 || usage.cacheRead !== 0 || usage.cacheWrite !== 0 || usage.cost !== 0 || usage.turns !== 0 ? { usage } : {}),
 		...(sessionFile ? { sessionFile } : {}),
 		...(child.recovery ? { recovery: child.recovery } : {}),
@@ -5397,6 +5419,54 @@ export async function steerWorkflowChildByKey(input: {
 		}
 		await new Promise<void>((resolve) => setTimeout(resolve, Math.min(10, Math.max(1, deadline - Date.now()))));
 	}
+}
+
+// Only a request prepared by its owning workflow may carry the reserved native run id.
+type TaskCheckout = Awaited<ReturnType<typeof acquireTaskWorktree>> & { placementDigest: string; evidence: string[] };
+const taskCheckouts = new WeakMap<SubagentParamsLike, TaskCheckout>();
+
+function parallelTaskCheckouts(plan: NonNullable<SubagentParamsLike["taskWorktrees"]>, source: string, ctx: ExtensionContext, config: ExtensionConfig, baseRef?: string) {
+	const parentSessionId = ctx.sessionManager.getSessionId();
+	// The workflow trace may be visible to observers before admission starts.
+	const runIds = new Map(plan.keys.map((_, i) => [`task-${i + 1}`, randomUUID()]));
+	const checkouts = new Map<string, TaskCheckout>();
+	const evidence: string[] = [];
+	return {
+		parentSessionId,
+		evidence,
+		summary() { return evidence.length ? ` ${evidence.join(" ")}` : ""; },
+		async admit(calls: { key: string }[], signal: AbortSignal, deadlineAt?: number) {
+			if (!parentSessionId || parentSessionId !== ctx.sessionManager.getSessionId()) throw new Error(MISSING_HERDR_PARENT);
+			if (checkouts.size || calls.length !== plan.keys.length || calls.some(({ key }, i) => key !== `task-${i + 1}`)) throw new Error("taskWorktrees: unexpected parallel group. No children launched.");
+			const parent = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: source, sessionId: parentSessionId, sessionFile: ctx.sessionManager.getSessionFile() ?? null });
+			if (typeof parent === "string") throw new Error(parent);
+			// runs.all waits on this single admission promise. Never hand a partial batch to the executor.
+			for (const [index, { key }] of calls.entries()) {
+				signal.throwIfAborted();
+				try {
+					const checkout = await acquireTaskWorktree({
+						cwd: parent.cwd, spec: plan.spec, task: plan.keys[index]!, baseCommit: plan.baseCommit, baseRef,
+						parentSessionId, runId: runIds.get(key)!, baseDir: config.worktreeBaseDir, branchPrefix: config.worktreeBranchPrefix, signal, deadlineAt,
+					});
+					// Recheck the exact same host, parent and control marker for both launches. Only cwd varies.
+					const placementDigest = stableJsonDigest({ ...parent, cwd: checkout.cwd });
+					checkouts.set(key, { ...checkout, placementDigest, evidence });
+				} catch (error) {
+					signal.throwIfAborted();
+					throw new Error(`taskWorktrees: ${key} checkout unavailable. Check the base, source cleanliness and writer ownership. No children launched; existing grants retained.`, { cause: error });
+				}
+			}
+		},
+		bind(key: string, request: SubagentParamsLike) {
+			const checkout = checkouts.get(key);
+			if (!checkout || request.action || taskCheckouts.has(request)) throw new Error(`taskWorktrees: ${key} has no fresh checkout. Do not redispatch.`);
+			checkouts.delete(key);
+			request.cwd = checkout.cwd;
+			taskCheckouts.set(request, checkout);
+			// Even a settled prompt leaves a live interactive writer. Do not endWrite here.
+		},
+		runId(key: string) { return runIds.get(key); },
+	};
 }
 
 export async function preflightWorkflowWorktrees(input: {
@@ -5882,6 +5952,20 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (typeof consumed === "string") return buildRequestedModeError(requestParams, consumed);
 			workflowResource = { permit: workflowResourcePermit, ...consumed };
 		}
+		const taskWorktrees = requestParams.taskWorktrees;
+		if (taskWorktrees !== undefined) {
+			const keys = taskWorktrees?.keys;
+			const refuse = (reason: string) => buildRequestedModeError(requestParams, `taskWorktrees: ${reason}`);
+			if (!isTaskWorktreeKey(taskWorktrees?.spec) || !Array.isArray(keys) || !keys.every(isTaskWorktreeKey)) return refuse("Invalid spec or task key.");
+			if (new Set(keys.map(key => key.toLowerCase())).size !== keys.length) {
+				return refuse("Supply distinct task keys (case insensitive).");
+			}
+			if (!requestsWindowsHerdr(requestParams.machine) || !["parallel", "tasks"].includes(workflowResource?.provenance.name ?? "")) return refuse("Use tasks with machine: 'local' on Windows Herdr.");
+			if (requestParams.worktree ?? deps.config.worktree) return refuse("Managed worktrees cannot be combined with placement.");
+			if (requestParams.reuseFrom !== undefined || workflowResumeLaunch) return refuse("Cannot reuse or relaunch an existing writer. Reconcile its checkout first.");
+			const { taskWorktrees: _allocation, ...defaults } = requestParams;
+			requestParams = defaults;
+		}
 		if (requestParams.workflowScript !== undefined && normalizedAction === undefined) {
 			const workflowArgsEvidence = requestParams.args === undefined ? undefined : { args: requestParams.args, argsDigest: stableJsonDigest(requestParams.args) };
 			const workflowArgs = workflowArgsEvidence?.args;
@@ -5922,6 +6006,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			const workflowUsageBudget = validateUsageBudgetConfig(requestParams.usageBudget ?? deps.config.usageBudget, requestParams.usageBudget ? "usageBudget" : "config.usageBudget");
 			if (workflowUsageBudget.error) return buildRequestedModeError(requestParams, workflowUsageBudget.error);
 			const workflowCwd = resolveRequestedCwd(parentCwd, requestParams.cwd);
+			const taskBatch = taskWorktrees && parallelTaskCheckouts(taskWorktrees, workflowCwd, ctx, deps.config, requestParams.baseRef);
 			const discoverWorkflowAgents = (cwd: string, scope: AgentScope) => deps.discoverAgents(cwd, scope, workflowParentModel?.provider);
 			const workflowAgents = discoverWorkflowAgents(workflowCwd, resolveExecutionAgentScope(requestParams.agentScope)).agents;
 			const workflowArtifactConfig: ArtifactConfig = omitUndefinedProperties({
@@ -5960,7 +6045,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			let workflowReuseSource: ReturnType<typeof readNamedWorkflowReuseSource> | undefined;
 			try {
 				if (requestParams.reuseFrom !== undefined) workflowReuseSource = readNamedWorkflowReuseSource(DIRS.async, requestParams.reuseFrom, workflowScriptDigest(requestParams.workflowScript), workflowCwd, workflowResumeLaunch?.presetRunId);
-				else if (workflowRunId) workflowReuseSource = findWorkflowReuseSource(DIRS.async, resolveCurrentSessionId(ctx.sessionManager), workflowScriptDigest(requestParams.workflowScript), workflowArgsDigest);
+				else if (workflowRunId && !taskBatch) workflowReuseSource = findWorkflowReuseSource(DIRS.async, resolveCurrentSessionId(ctx.sessionManager), workflowScriptDigest(requestParams.workflowScript), workflowArgsDigest);
 			} catch (error) {
 				return { content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }], isError: true, details: { mode: "workflow", results: [] } };
 			}
@@ -6076,11 +6161,13 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				deps.state.workflowControllers.set(workflowRunId, controller);
 				workflowCapacity?.markWorkflowStarted();
 				if (workflowCapacity) deps.state.activeAsyncCapacity = getActiveAsyncCapacitySnapshot(currentSessionId, resolveMaxActiveAsyncRunsPerSession(deps.config.maxActiveAsyncRunsPerSession), { liveWorkflowRunIds: new Set(deps.state.workflowControllers.keys()), abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) });
+				const workflowProcess = currentRecordedPid();
 				let status: AsyncStatus = {
 					runId: workflowRunId,
 					toolCallId,
 					sessionId: currentSessionId ?? undefined,
 					completionOwnerId,
+					...(taskBatch ? { herdrParentSessionId: taskBatch.parentSessionId, completionOwnerProcess: workflowProcess } : {}),
 					mode: "workflow",
 					state: "running",
 					startedAt,
@@ -6089,7 +6176,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					cwd: workflowCwd,
 					...(workflowSessionRoot ? { sessionRoot: workflowSessionRoot } : {}),
 					...(requestParams.scheduleOrigin ? { scheduleOrigin: requestParams.scheduleOrigin } : {}),
-					...currentRecordedPid(),
+					...workflowProcess,
 					...(workflowCapabilityCeiling ? { admissionCapabilityCeiling: workflowCapabilityCeiling } : {}),
 					steps: [],
 					...(workflowPreflight ? { preflight: workflowPreflight } : {}),
@@ -6263,7 +6350,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						let resultPublished = false;
 						settleResultPublication = (published) => { resultPublished = published; };
 						pendingResultPublication = undefined;
-						runPersistence.write(resultPath, payload);
+						runPersistence.write(resultPath, taskBatch ? { ...payload, completionOwnerProcess: workflowProcess } : payload);
 						// Only capacity deferral yields; ordinary publication remains synchronous.
 						if (!resultPublished) pendingResultPublication = new Promise<boolean>((resolve) => { settleResultPublication = resolve; });
 						return true;
@@ -6293,6 +6380,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					status.currentStep = runningSteps.length === 1 ? steps.indexOf(runningSteps[0]!) : undefined;
 				};
 				const workflowJob: AsyncJobState = { asyncId: workflowRunId, asyncDir, toolCallId, cwd: workflowCwd, ...(workflowSessionRoot ? { sessionRoot: workflowSessionRoot } : {}), status: "running", sessionId: currentSessionId ?? undefined, mode: "workflow", agents: [], steps: [], ...(workflowPreflight ? { preflight: workflowPreflight } : {}), startedAt, updatedAt: startedAt, ...(requestParams.scheduleOrigin ? { scheduleOrigin: requestParams.scheduleOrigin } : {}), ...(timeout !== undefined ? { timeoutMs: timeout, deadlineAt: startedAt + timeout } : {}), workflow: status.workflow, workflowChildren: status.workflowChildren };
+				if (taskBatch) workflowJob.herdrWorkflow = true;
 				deps.state.asyncJobs.set(workflowRunId, workflowJob);
 				deps.state.fleetJobs ??= new Map();
 				deps.state.fleetJobs.set(workflowRunId, workflowJob);
@@ -6597,6 +6685,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 									...(stepSessionName ? { sessionName: stepSessionName } : {}),
 									label: entryLabel ?? entry.key,
 									workflowKey: entry.key,
+									...(taskBatch ? { herdrLaunchRunId: taskBatch.runId(entry.key) } : {}),
 									parentWorkflowRunId: workflowRunId,
 									status: mapped,
 									startedAt: Date.now(),
@@ -6755,6 +6844,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								await preflightWorkflowWorktrees({ workflowDefaults: workflowChildDefaults, defaultWorktree: deps.config.worktree, calls, ctxCwd: parentCwd, signal: admissionSignal, deadlineAt: workflowDeadlineAt });
 								const outputClaims = workflowChildOutputClaims({ ctxCwd: parentCwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
 								if (outputClaims.error) throw new Error(outputClaims.error);
+								if (taskBatch) await taskBatch.admit(calls, admissionSignal, workflowDeadlineAt);
 								status.runFanoutBudget = claimRunFanoutBatch(workflowFanoutBudget, calls.map(({ key }) => `workflow[${key}]`));
 								if (outputClaims.claims) applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
 								if (outputClaims.childClaims) for (const [key, claimPath] of outputClaims.childClaims) childOutputClaimPaths.set(key, claimPath);
@@ -6816,9 +6906,10 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 										{ ...prepareWorkflowChildLaunchParams({ workflowDefaults: workflowChildDefaults, childParams, parentWorkflowRunId: workflowRunId, workflowKey: key, ctxCwd: parentCwd, workflowCwd, artifactsDir: workflowArtifactsDir, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, outputOverride: childOutputOverrides.get(key), outputClaimPath: childOutputClaimPaths.get(key), options: { missionDetached: detachWorkflowChildMissions, awaitDetachedChild: true, runFanoutBudget: workflowFanoutBudget, parentDeadlineAt: workflowDeadlineAt, capabilityCeiling: workflowCapabilityCeiling } }), runFanoutAdmitted: admission.admitted },
 										missionBinding,
 										deps.asyncByDefault,
-										undefined,
+										taskBatch?.runId(key),
 										inheritedNestedRoute(deps)?.rootRunId,
 									);
+									taskBatch?.bind(key, childRequest);
 									preparedChildParams = childRequest;
 									const approval = await approveWorkflowChildLaunch(ctx, () => workflowChildLaunchArgs(workflowRunId, key, childRequest, childParams.agent, parentCwd, discoverWorkflowAgents), workflowSignal);
 									if ("refusal" in approval) return buildRequestedModeError(childRequest, approval.refusal);
@@ -6919,7 +7010,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						const emitPreview = workflow.emits.length > 0 ? ` Emitted: ${emitText.length > 1_000 ? `${emitText.slice(0, 1_000)}…` : emitText}` : "";
 						const previewNote = returnText.length > 1_000 || emitText.length > 1_000 ? ` (truncated; full return value and emits: ${statusPath} (workflow.value, workflow.emits))` : "";
 						const runningSummary = workflowRunningChildrenSummary(workflow.children);
-						const summary = `${runningSummary ? `Workflow dispatch completed; ${runningSummary}` : `Workflow completed with ${workflow.children.length} child run(s).`} Return: ${returnPreview}${emitPreview}${previewNote} Trace: ${workflow.trace.length} event(s).${workflowOutputPathMappingSummary(workflow.children)}${finalPreflightWarnings.length ? ` ${finalPreflightWarnings.join(" ")}` : ""}`;
+						const summary = `${runningSummary ? `Workflow dispatch completed; ${runningSummary}` : `Workflow completed with ${workflow.children.length} child run(s).`}${taskBatch?.summary() ?? ""} Return: ${returnPreview}${emitPreview}${previewNote} Trace: ${workflow.trace.length} event(s).${workflowOutputPathMappingSummary(workflow.children)}${finalPreflightWarnings.length ? ` ${finalPreflightWarnings.join(" ")}` : ""}`;
 						const outputWarning = writeWorkflowAggregateOutput(workflowAggregateOutputPath, summary, producedChildOutputPaths);
 						const resultSummary = appendWorkflowOutputWarning(summary, outputWarning);
 						const workflowUsage = sumResultsUsage(workflowResults);
@@ -6975,7 +7066,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						const errorPreview = status.error && status.error.length > 1_000 ? `${status.error.slice(0, 1_000)}… (truncated; full error: ${statusPath} (error))` : status.error;
 						const terminalSummary = `${status.state === "complete"
 							? "Workflow completed after detached child finished."
-							: errorPreview ?? (pauseForDetached ? "Workflow paused." : "Workflow failed.")}${stopCause ? ` ${WORKFLOW_RUNTIME_REPLACED_STOP_NOTICE}` : ""}${workflowOutputPathMappingSummary(partial.children)}${finalPreflightWarnings.length ? ` ${finalPreflightWarnings.join(" ")}` : ""}`;
+							: errorPreview ?? (pauseForDetached ? "Workflow paused." : "Workflow failed.")}${taskBatch?.summary() ?? ""}${stopCause ? ` ${WORKFLOW_RUNTIME_REPLACED_STOP_NOTICE}` : ""}${workflowOutputPathMappingSummary(partial.children)}${finalPreflightWarnings.length ? ` ${finalPreflightWarnings.join(" ")}` : ""}`;
 						// Only completion writes the declared file, so its existence never reads as a delivered report.
 						const outputWarning = status.state === "complete"
 							? writeWorkflowAggregateOutput(workflowAggregateOutputPath, terminalSummary, producedChildOutputPaths)
@@ -7090,6 +7181,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						await preflightWorkflowWorktrees({ workflowDefaults: workflowChildDefaults, defaultWorktree: deps.config.worktree, calls, ctxCwd: ctx.cwd, signal: admissionSignal, deadlineAt: workflowDeadlineAt });
 						const outputClaims = workflowChildOutputClaims({ ctxCwd: ctx.cwd, workflowCwd, artifactsDir: workflowArtifactsDir, workflowRunId: foregroundWorkflowRunId, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, state: deps.state, claimedOutputPaths, entries: calls });
 						if (outputClaims.error) throw new Error(outputClaims.error);
+						if (taskBatch) await taskBatch.admit(calls, admissionSignal, workflowDeadlineAt);
 						claimRunFanoutBatch(workflowFanoutBudget, calls.map(({ key }) => `workflow[${key}]`));
 						if (outputClaims.claims) applyWorkflowChildOutputClaims(claimedOutputPaths, outputClaims.claims);
 						if (outputClaims.childClaims) for (const [key, claimPath] of outputClaims.childClaims) childOutputClaimPaths.set(key, claimPath);
@@ -7121,9 +7213,10 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 								{ ...prepareWorkflowChildLaunchParams({ workflowDefaults: workflowChildDefaults, childParams: delegatedWorkflowPermit ? { ...childParams, async: false } : childParams, parentWorkflowRunId: foregroundWorkflowRunId, workflowKey: key, ctxCwd: ctx.cwd, workflowCwd, artifactsDir: workflowArtifactsDir, aggregateOutputPath: workflowAggregateOutputPath, configuredOutputBaseDir, discoverAgents: discoverWorkflowAgents, agents: workflowAgents, workflowAgentScope: workflowChildDefaults.agentScope, outputOverride: childOutputOverrides.get(key), outputClaimPath: childOutputClaimPaths.get(key), options: { missionDetached: detachWorkflowChildMissions, suppressRoutineResultIntercom: chatProgress.mode === "live-card", runFanoutBudget: workflowFanoutBudget, parentDeadlineAt: workflowDeadlineAt, capabilityCeiling: workflowCapabilityCeiling } }), runFanoutAdmitted: admission.admitted },
 								missionBinding,
 								deps.asyncByDefault,
-								undefined,
+								taskBatch?.runId(key),
 								inheritedNestedRoute(deps)?.rootRunId,
 							);
+							taskBatch?.bind(key, childRequest);
 							preparedChildParams = childRequest;
 							const approval = await approveWorkflowChildLaunch(ctx, () => workflowChildLaunchArgs(foregroundWorkflowRunId, key, childRequest, childParams.agent, ctx.cwd, discoverWorkflowAgents), workflowSignal);
 							if ("refusal" in approval) return buildRequestedModeError(childRequest, approval.refusal);
@@ -7212,7 +7305,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const runningSummary = workflowRunningChildrenSummary(workflow.children);
 				const outputMappings = workflowOutputPathMappingSummary(workflow.children).trim();
 				const displayText = formatWorkflowResultText({
-					head: [...(workflowPreflight ? [formatWorkflowPreflight(workflowPreflight)] : []), runningSummary ? `Workflow dispatch completed; ${runningSummary}` : "Workflow completed."],
+					head: [...(workflowPreflight ? [formatWorkflowPreflight(workflowPreflight)] : []), runningSummary ? `Workflow dispatch completed; ${runningSummary}` : "Workflow completed.", ...(taskBatch?.evidence ?? [])],
 					script: [
 						`Return:\n${formatWorkflowValue(workflow.value)}`,
 						...(workflow.emits.length > 0 ? [`Emitted:\n${workflow.emits.map(formatWorkflowValue).join("\n")}`] : []),
@@ -7240,7 +7333,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const trace = finalPreflightTrace.map((entry) => ({ line: `- ${entry.operation} ${entry.key}: ${entry.state}${entry.runId ? ` (${entry.runId})` : ""}${entry.warning ? ` — ${entry.warning}` : ""}`, error: entry.error }));
 				const outputMappings = workflowOutputPathMappingSummary(partial.children).trim();
 				const displayText = appendWorkflowOutputWarning(formatWorkflowResultText({
-					head: workflowPreflight ? [formatWorkflowPreflight(workflowPreflight)] : [],
+					head: [...(workflowPreflight ? [formatWorkflowPreflight(workflowPreflight)] : []), ...(taskBatch?.evidence ?? [])],
 					script: [
 						`Workflow failed: ${text}`,
 						...(partial.emits.length > 0 ? [`Emitted:\n${partial.emits.map(formatWorkflowValue).join("\n")}`] : []),
@@ -7897,6 +7990,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					if (!asyncJob?.asyncDir) return { content: [{ type: "text", text: `Status file not found for async workflow '${workflowRunId}'.` }], isError: true, details: { mode: "management", results: [] } };
 					const status = readStatus(asyncJob.asyncDir);
 					if (!status) return { content: [{ type: "text", text: `Status file not found for async workflow '${workflowRunId}'.` }], isError: true, details: { mode: "management", results: [] } };
+					if (tabControlDenied(status, workflowRunId, deps.state)) return { content: [{ type: "text", text: `Workflow '${workflowRunId}' requires its original Windows Tab controller.` }], isError: true, details: { mode: "management", results: [] } };
 					const resolution = resolveAsyncStatusChild(status, paramsWithResolvedCwd.childId);
 					if (!resolution.ok) return { content: [{ type: "text", text: resolution.message }], isError: true, details: { mode: "management", results: [] } };
 					if (!isStoppableAsyncStatusStep(resolution.child.step)) return { content: [{ type: "text", text: `Child '${paramsWithResolvedCwd.childId}' in async run '${workflowRunId}' is ${resolution.child.step.status}; stop only supports pending or running children.` }], isError: true, details: { mode: "management", results: [] } };
@@ -8065,6 +8159,10 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		const unknownAgentDiagnosticContext = diagnosticContextFromDiscovery(discovered, effectiveCwd, scope);
 		const canonicalParams = canonicalizeExecutionParams(effectiveParams, discoveredAgents, discovered.agentDiagnostics, unknownAgentDiagnosticContext);
 		let windowsHerdr: ExecutionContextData["windowsHerdr"];
+		const checkout = taskCheckouts.get(params);
+		if (checkout && (!canonicalParams.windowsHerdr || checkout.parentSessionId !== requestPiSessionId || checkout.cwd !== effectiveParams.machineCwd)) {
+			return buildRequestedModeError(effectiveParams, "taskWorktrees: checkout or Windows parent identity changed. No child launched.");
+		}
 		if (canonicalParams.windowsHerdr) {
 			const agent = canonicalParams.windowsHerdr;
 			if (!requestPiSessionId?.trim()) return buildRequestedModeError(effectiveParams, MISSING_HERDR_PARENT);
@@ -8084,7 +8182,8 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			if (runToolBudget.toolBudget || configToolBudget.toolBudget || agent.toolBudget) return refuse("Pane placement cannot enforce tool budgets. Use an unplaced native Pi child.");
 			const placement = await resolveWindowsHerdrPlacement({ cwd: ctx.cwd, stepCwd: effectiveParams.machineCwd, sessionId: requestPiSessionId, sessionFile: parentSessionFile });
 			if (typeof placement === "string") return refuse(placement);
-			windowsHerdr = placement;
+			if (checkout && stableJsonDigest(placement) !== checkout.placementDigest) return refuse("Parent or task checkout changed after admission. No child launched.");
+			windowsHerdr = checkout ? { ...placement, taskCheckout: { branch: checkout.branch, baseCommit: checkout.baseCommit } } : placement;
 		}
 		if (canonicalParams.error) return buildRequestedModeError(effectiveParams, canonicalParams.error);
 		effectiveParams = canonicalParams.params!;
@@ -8242,7 +8341,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				return toExecutionErrorResult(effectiveParams, error, contextPolicy.contextSummary);
 			}
 		}
-		const runId = randomUUID();
+		const runId = checkout?.runId ?? randomUUID();
 		const foregroundTimeout = resolveSingleAgentLaunchTimeout(
 			effectiveParams,
 			effectiveAsync,
@@ -8251,7 +8350,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 		);
 		if (foregroundTimeout.error) return buildRequestedModeError(effectiveParams, foregroundTimeout.error);
 		const controlConfig = resolveControlConfig(deps.config.control, effectiveParams.control);
-		const requestedWorkflowChildAsyncId = typeof effectiveParams.workflowChildAsyncId === "string" ? effectiveParams.workflowChildAsyncId.trim() : "";
+		const requestedWorkflowChildAsyncId = checkout?.runId ?? (typeof effectiveParams.workflowChildAsyncId === "string" ? effectiveParams.workflowChildAsyncId.trim() : "");
 		const asyncRunId = requestedWorkflowChildAsyncId && path.basename(requestedWorkflowChildAsyncId) === requestedWorkflowChildAsyncId
 			? requestedWorkflowChildAsyncId
 			: randomUUID();
@@ -8640,7 +8739,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						? deriveChildSessionName({ agent: singleTask.agent, task: singleTask.task })
 						: undefined;
 				const launch = hasSingle
-					? { agent: effectiveParams.agent!, ...(singleSessionName ? { sessionName: singleSessionName } : {}), sessionFile: childSessionFileForTask(effectiveParams.agent!, 0, effectiveParams.model), ...(effectiveParams.cwd ? { cwd: effectiveParams.cwd } : {}), async: effectiveAsync, runId: effectiveAsync ? asyncRunId : runId }
+					? { agent: effectiveParams.agent!, ...(singleSessionName ? { sessionName: singleSessionName } : {}), sessionFile: childSessionFileForTask(effectiveParams.agent!, 0, effectiveParams.model), ...(checkout ? { cwd: checkout.cwd } : effectiveParams.cwd ? { cwd: effectiveParams.cwd } : {}), async: effectiveAsync, runId: effectiveAsync ? asyncRunId : runId }
 					: singleTask
 						? { agent: singleTask.agent, ...(singleSessionName ? { sessionName: singleSessionName } : {}), sessionFile: childSessionFileForTask(singleTask.agent, 0, singleTask.model), async: effectiveAsync, runId: effectiveAsync ? asyncRunId : runId }
 						: undefined;
@@ -8730,6 +8829,12 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			: ` subagent_workflow takes a named workflow as name and a script file path as file. To run script text, pass it as ${toolCall("subagent_workflow", { script: FILL_IN })}, or write it in one \`\`\`js workflow block in the same reply and call ${toolCall("subagent_workflow")}.`;
 		let workflowLaunch: WorkflowLaunch | undefined;
 		const workflowResumeLaunch = workflowResumeLaunches.get(params);
+		if (publicParams.taskWorktrees !== undefined) {
+			const tasks = workflow === "parallel" ? publicParams.args?.tasks : publicParams.tasks;
+			if (!Array.isArray(tasks) || tasks.length !== publicParams.taskWorktrees?.keys?.length || tasks.some(item => item?.cwd !== undefined)) {
+				return errorResult("taskWorktrees needs one key per task and a shared source directory. Omit per-task cwd.");
+			}
+		}
 		if (publicParams.tasks !== undefined || publicParams.chain !== undefined) {
 			// Normalization admits chain/tasks only with workflow scripts disabled; the original input was checked above.
 			const kind = publicParams.tasks !== undefined ? "tasks" : "chain";

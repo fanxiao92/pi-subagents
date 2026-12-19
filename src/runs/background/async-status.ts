@@ -28,7 +28,7 @@ import { formatTimeoutRecoveryLines, projectTimeoutRecovery } from "../shared/mu
 import { formatWorkflowChecklistText, projectWorkflowChecklist } from "../../workflows/workflow-checklist.ts";
 import type { RawDrainStatusObserver } from "../shared/readonly-drain-observation.ts";
 import { childWatchdogProgressForModel } from "../../watchdog/child-status.ts";
-import { matchesTabParent, ownerSessionIds } from "../shared/run-ownership.ts";
+import { isTabWorkflow, matchesTabParent, ownerSessionIds } from "../shared/run-ownership.ts";
 
 interface AsyncRunStepSummary {
 	index: number;
@@ -46,6 +46,7 @@ interface AsyncRunStepSummary {
 	branch?: string;
 	provider?: "native" | "worktrunk";
 	naming?: WorktreeNaming;
+	herdrLaunchRunId?: string;
 	runId?: string;
 	outputName?: string;
 	structured?: boolean;
@@ -98,6 +99,7 @@ interface AsyncRunStepSummary {
 
 export interface AsyncRunSummary {
 	herdrTab?: AsyncStatus["herdrTab"];
+	herdrWorkflow?: true;
 	id: string;
 	asyncDir: string;
 	toolCallId?: string;
@@ -367,6 +369,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 			...(step.branch ? { branch: step.branch } : {}),
 			...(step.provider ? { provider: step.provider } : {}),
 			...(step.naming ? { naming: step.naming } : {}),
+			...(step.herdrLaunchRunId ? { herdrLaunchRunId: step.herdrLaunchRunId } : {}),
 			...(step.runId ? { runId: step.runId } : {}),
 			...(step.outputName ? { outputName: step.outputName } : {}),
 			...(step.structured ? { structured: step.structured } : {}),
@@ -426,6 +429,7 @@ function statusToSummary(asyncDir: string, status: AsyncStatus & { cwd?: string 
 	return {
 		id: status.runId || path.basename(asyncDir),
 		...(status.herdrTab ? { herdrTab: status.herdrTab } : {}),
+		...(isTabWorkflow(status) ? { herdrWorkflow: true } : {}),
 		asyncDir,
 		...(status.toolCallId ? { toolCallId: status.toolCallId } : {}),
 		...(status.sessionId ? { sessionId: status.sessionId } : {}),

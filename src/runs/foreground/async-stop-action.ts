@@ -146,6 +146,9 @@ export function stopAsyncRun(
 	const workflowController = childId === undefined && workflowRunId ? state.workflowControllers?.get(workflowRunId) : undefined;
 	const workflowAsyncDir = workflowController && workflowRunId ? target?.asyncDir ?? state.asyncJobs.get(workflowRunId)?.asyncDir : undefined;
 	const workflowStatus = workflowAsyncDir ? readStatus(workflowAsyncDir) : undefined;
+	if (workflowRunId && tabControlDenied(workflowStatus, workflowRunId, state)) {
+		return { content: [{ type: "text", text: `Workflow '${workflowRunId}' requires its original Windows Tab controller.` }], isError: true, details: { mode: "management", results: [] } };
+	}
 	// Controllers outlive a session switch; a workflow owned by another session falls through to the ownership check below.
 	const foreignWorkflow = Boolean(state.currentSessionId && workflowStatus && workflowStatus.sessionId !== state.currentSessionId);
 	if (drain) {

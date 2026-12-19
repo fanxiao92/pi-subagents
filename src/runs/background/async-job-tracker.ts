@@ -34,7 +34,7 @@ import { readProcessTerminal } from "./process-terminal.ts";
 import { withCachedUiContext } from "../../shared/extension-context.ts";
 import { OWNING_SESSION_COMPLETION_OWNER } from "../../shared/completion-owner.ts";
 import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
-import { matchesTabParent, ownerSessionIds } from "../shared/run-ownership.ts";
+import { isTabJob, isTabWorkflow, matchesTabParent, ownerSessionIds } from "../shared/run-ownership.ts";
 import { reportSessionWarning } from "../../shared/session-warnings.ts";
 
 interface AsyncJobTrackerOptions {
@@ -181,6 +181,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		return {
 			asyncId: run.id,
 			...(run.herdrTab ? { herdrTab: run.herdrTab } : {}),
+			...(run.herdrWorkflow ? { herdrWorkflow: true } : {}),
 			asyncDir: run.asyncDir,
 			toolCallId: run.toolCallId,
 			status: run.state,
@@ -460,7 +461,8 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 	};
 
 	const matchesTrackedTab = (job: AsyncJobState, status: ReturnType<typeof readStatus>) => {
-		if (status?.herdrTab && matchesTabParent(status, job.asyncId, state.currentSessionId, state.supervisorOwnerSessionId ?? null)) return true;
+		if (status && (job.herdrWorkflow ? isTabWorkflow(status) && !status.herdrTab : status.herdrTab)
+			&& matchesTabParent(status, job.asyncId, state.currentSessionId, state.supervisorOwnerSessionId ?? null)) return true;
 		reportSessionWarning(state, `Cannot verify Windows Herdr run ${job.asyncId}. Keeping its last known state; check the original Tab and do not redispatch.`);
 		return false;
 	};
@@ -497,7 +499,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			unverifiedRuns.delete(job.asyncId);
 		}
 		// Never reconcile or read control events from a replaced Tab run directory.
-		if (job.herdrTab) {
+		if (isTabJob(job)) {
 			let stored = null;
 			try { stored = readStatus(job.asyncDir); } catch { /* Unreadable ownership is not a terminal result. */ }
 			if (!matchesTrackedTab(job, stored)) return false;
@@ -547,7 +549,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				},
 			});
 			const status = reconciliation.status ?? readStatus(job.asyncDir);
-			if ((job.herdrTab || status?.herdrTab) && !matchesTrackedTab(job, status)) return false;
+			if ((isTabJob(job) || status?.herdrTab) && !matchesTrackedTab(job, status)) return false;
 			unreadableStatusRuns.delete(job.asyncId);
 			if (!bridgeAlreadyRequired) {
 				const bridgeEligibility = externalJobBridgeEligibility(status?.steps);
@@ -822,6 +824,12 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		if (!info.id) return;
 		if (typeof state.currentSessionId === "string" && info.sessionId !== state.currentSessionId) return;
 		const existingJob = state.asyncJobs.get(info.id);
+		if (existingJob?.herdrWorkflow) {
+			// The executor registers its coordinator before announcing the start. Keep that exact directory.
+			watchJob(existingJob);
+			ensurePoller();
+			return scheduleJobRefresh(info.id, 0);
+		}
 		if (existingJob?.herdrTab) return scheduleJobRefresh(info.id, 0);
 		const now = Date.now();
 		const asyncDir = info.asyncDir ?? path.join(asyncDirRoot, info.id);
@@ -892,7 +900,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		if (!asyncId) return;
 		const job = state.asyncJobs.get(asyncId);
 		// An event can lag a restore. Only the original status advances a Tab or arms cleanup.
-		if (job?.herdrTab) return scheduleJobRefresh(asyncId, 0);
+		if (isTabJob(job)) return scheduleJobRefresh(asyncId, 0);
 		let nestedRefreshFailed = false;
 		if (job) {
 			job.status = result.state ?? (result.success ? "complete" : "failed");
@@ -944,6 +952,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		state.cleanupTimers.clear();
 		state.asyncJobs.clear();
 		state.fleetJobs?.clear();
+		state.recoveredTabRuns?.clear();
 		state.foregroundControls?.clear();
 		state.liveAsyncSessionRoots?.clear();
 		state.lastForegroundControlId = null;
