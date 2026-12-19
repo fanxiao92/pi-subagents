@@ -18,14 +18,20 @@ function git(cwd: string, ...args: string[]) {
 }
 
 // Even a regression during the red phase must not remove an occupied or unproven tree.
-function forbidRemoval(t: TestContext) {
+function guardRemovals(t: TestContext, repo: string, directory: string) {
+	let allowed: string | undefined;
 	const spawn = childProcess.spawnSync;
 	const guard = t.mock.method(childProcess, "spawnSync", (cmd: string, args: string[], opts: object) => {
-		if (cmd === "git" && args.includes("worktree") && args.includes("remove")) throw new Error("Unexpected Git removal");
+		if (cmd === "git" && args.includes("worktree") && args.includes("remove")) {
+			if (!allowed || args[0] !== "-C" || args[1] !== repo) throw new Error("Unexpected Git removal");
+			assert.deepEqual(args.slice(args.indexOf("worktree")), ["worktree", "remove", "--", allowed]);
+			allowed = undefined;
+		}
 		return spawn(cmd, args, opts);
 	});
 	syncBuiltinESMExports();
 	t.after(() => { guard.mock.restore(); syncBuiltinESMExports(); });
+	return (task: string) => { allowed = path.join(directory, task); };
 }
 
 async function fixture(t: TestContext) {
@@ -52,19 +58,31 @@ async function fixture(t: TestContext) {
 		return { error: !!result.isError, text: result.content[0]?.text ?? "" };
 	}
 	const call = (op: string, checkout: object, caller = executor, context = ctx) => manage(op, { checkout }, caller, context);
-	async function writer(task: string, file = task) {
+	async function writer(task: string, file = task, base: { baseRef?: string; baseCommit: string } = { baseCommit }) {
 		const runId = randomUUID();
-		const grant = await acquireTaskWorktree({ spec, task, runId, parentSessionId: ctx.sessionManager.getSessionId(), baseDir, cwd: repo, baseCommit });
+		const grant = await acquireTaskWorktree({ spec, task, runId, parentSessionId: ctx.sessionManager.getSessionId(), baseDir, cwd: repo, ...base });
 		fs.writeFileSync(path.join(grant.cwd, file), `${task} work`);
 		git(grant.cwd, "add", file);
 		const writer = spawnSync("git", ["commit", "-qm", task], { cwd: grant.cwd, encoding: "utf8", windowsHide: true });
 		assert.equal(writer.status, 0, writer.stderr);
 		assert.ok(writer.pid > 0);
 		const commit = git(grant.cwd, "rev-parse", "HEAD");
-		const checkout = { spec, task, runId, baseCommit, commit, integrationBranch, expectedHead: baseCommit, authorized: true };
+		const checkout = { spec, task, runId, baseCommit: grant.baseCommit, commit, integrationBranch, expectedHead: grant.baseCommit, authorized: true };
 		return { ...grant, writerPid: writer.pid, checkout, merge: { ...checkout, policy: "no-ff", createIntegration: true } };
 	}
-	return { root, repo, baseDir, baseCommit, ctx, integration, integrationBranch, writer, call, manage };
+	const allowRemoval = guardRemovals(t, repo, path.dirname(integration));
+	return { root, repo, baseDir, baseCommit, ctx, integration, integrationBranch, writer, call, manage, allowRemoval };
+}
+
+async function dependentFixture(t: TestContext) {
+	const f = await fixture(t);
+	const first = await f.writer("api");
+	const merged = await f.call("integrate", first.merge);
+	assert.equal(merged.error, false, merged.text);
+	const baseRef = `refs/heads/${f.integrationBranch}`, tip = git(f.repo, "rev-parse", baseRef);
+	const next = await f.writer("next", "next", { baseRef, baseCommit: tip });
+	assert.equal(git(next.cwd, "show", "-s", "--format=%P"), tip);
+	return { ...f, first, baseRef, tip, next, request: { ...next.merge, createIntegration: false } };
 }
 
 describe("native task worktree management", () => {
@@ -152,7 +170,6 @@ describe("native task worktree management", () => {
 	it("does not let ordinary plan, discard or a caller-selected cwd authorize a task operation", async t => {
 		const { repo, writer, manage, integration } = await fixture(t);
 		const item = await writer("api"), handoffPath = item.handoffPath;
-		forbidRemoval(t);
 		const before = git(repo, "worktree", "list", "--porcelain"), handoff = fs.readFileSync(handoffPath, "utf8");
 		const plan = await manage("cleanup", { mode: "plan", repo, handoffPath });
 		assert.equal(plan.error, false, plan.text);
@@ -180,7 +197,6 @@ describe("native task worktree management", () => {
 			expectedHead = git(integration, "rev-parse", "HEAD");
 		}
 		const before = git(repo, "worktree", "list", "--porcelain");
-		forbidRemoval(t);
 		for (const [item, delivery] of [[api, live], [ui, runner]] as const) {
 			const result = await call("release", { ...item.checkout, expectedHead, requestId: delivery.requestId });
 			assert.match(result.text, /writer active/iu);
@@ -200,7 +216,6 @@ describe("native task worktree management", () => {
 			nativeMachine: { provider: "herdr", machineId: "local", receipt } }, item.parentSessionId);
 		const checkout = { ...item.checkout, expectedHead: git(integration, "rev-parse", "HEAD"), requestId: receipt.requestId };
 		const inventory = git(repo, "worktree", "list", "--porcelain"), handoff = fs.readFileSync(item.handoffPath, "utf8");
-		forbidRemoval(t);
 		const proof = file("task-recovery.json");
 		fs.renameSync(proof, `${proof}.retained`);
 		const notice = claim();
@@ -238,7 +253,6 @@ describe("native task worktree management", () => {
 			assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
 			assert.equal(fs.readFileSync(path.join(item.cwd, item.task), "utf8"), "api work");
 		};
-		forbidRemoval(t);
 		const proof = "task-recovery.json", saved = `${proof}.retained`;
 		const original = fs.readFileSync(first.file(proof), "utf8");
 		first.save(proof, JSON.parse(fs.readFileSync(second.file(proof), "utf8")));
@@ -272,7 +286,6 @@ describe("native task worktree management", () => {
 		assert.equal(merged.error, false, merged.text);
 		const request = { ...item.checkout, expectedHead: git(integration, "rev-parse", "HEAD"), requestId };
 		const inventory = git(repo, "worktree", "list", "--porcelain");
-		forbidRemoval(t);
 		let observations = 0;
 		host.onSnapshot = () => {
 			if (++observations === 2) host.view.panes.push({ ...host.view.panes[0]!, tab_id: "w1:t4", pane_id: "w1:p4", terminal_id: pane.terminalId,
@@ -300,7 +313,6 @@ describe("native task worktree management", () => {
 		const result = await call("integrate", item.merge);
 		assert.equal(result.error, false, result.text);
 		const request = { ...item.checkout, requestId: delivery.requestId, expectedHead: git(integration, "rev-parse", "HEAD") };
-		forbidRemoval(t);
 		const inventory = git(repo, "worktree", "list", "--porcelain");
 		host.onSnapshot = () => {
 			const owner = JSON.parse(fs.readFileSync(item.handoffPath, "utf8")).groups[0].taskWorktree;
@@ -323,7 +335,6 @@ describe("native task worktree management", () => {
 		const merged = await call("integrate", item.merge);
 		assert.equal(merged.error, false, merged.text);
 		const request = { ...item.checkout, expectedHead: git(integration, "rev-parse", "HEAD"), requestId };
-		forbidRemoval(t);
 		const rename = fs.renameSync;
 		let advanced: string | undefined;
 		const race = t.mock.method(fs, "renameSync", (source, dest) => {
@@ -345,7 +356,7 @@ describe("native task worktree management", () => {
 	});
 
 	it("releases only the two merged fixture checkouts once, keeps evidence and rejects replacement paths and integration branches", { skip: process.platform !== "win32" }, async t => {
-		const { root, repo, integration, baseCommit, writer, call } = await fixture(t);
+		const { root, repo, integration, baseCommit, writer, call, allowRemoval } = await fixture(t);
 		const { settle } = isolatedHost(t, root);
 		const api = await writer("api"), ui = await writer("ui");
 		const deliveries = [await settle(api), await settle(ui)];
@@ -364,6 +375,7 @@ describe("native task worktree management", () => {
 			assert.equal(fs.realpathSync.native(item.cwd), path.join(root, "worktrees", path.basename(repo), "s1", item.task));
 			assert.equal(git(item.cwd, "status", "--porcelain", "--ignored"), "");
 			assert.throws(() => process.kill(item.writerPid, 0), { code: "ESRCH" });
+			allowRemoval(item.task);
 			const result = await call("release", request);
 			assert.equal(result.error, false, result.text);
 			assert.match(result.text, /Released s1/u);
@@ -419,6 +431,135 @@ describe("native task worktree management", () => {
 			assert.equal(git(repo, "rev-parse", item.branch), item.checkout.commit);
 			assert.equal(fs.readFileSync(path.join(item.cwd, "shared"), "utf8"), `${item.task} work`);
 		}
+	});
+
+	it("integrates a dependent task based on the verified integration tip", async t => {
+		const { repo, integration, baseRef, tip, next, request, call, writer } = await dependentFixture(t);
+		const result = await call("integrate", request);
+		assert.equal(result.error, false, result.text);
+		assert.equal(git(integration, "show", "-s", "--format=%P"), `${tip} ${next.checkout.commit}`);
+		const head = git(repo, "rev-parse", baseRef);
+		assert.match((await call("integrate", request)).text, /already integrated/iu);
+		assert.match((await call("integrate", { ...request, expectedHead: head })).text, /different merge inputs/iu);
+		assert.match((await call("integrate", { ...request, createIntegration: true })).text, /different merge inputs/iu);
+		assert.equal(git(repo, "rev-parse", baseRef), head);
+		const last = await writer("last", "last", { baseRef, baseCommit: head });
+		const advanced = await call("integrate", { ...last.merge, createIntegration: false, policy: "ff-only" });
+		assert.equal(advanced.error, false, advanced.text);
+		assert.match((await call("integrate", request)).text, /already integrated/iu);
+		assert.equal(git(repo, "rev-parse", baseRef), last.checkout.commit);
+		git(integration, "switch", "-qc", "replacement");
+		assert.match((await call("integrate", request)).text, /ownership/iu);
+	});
+
+	it("rejects an ancestor off the integration chain and retains dependent work on external tip drift", async t => {
+		const { repo, integration, baseRef, tip, first, next, request, writer, call } = await dependentFixture(t);
+		const side = await writer("side", "side", { baseRef: `refs/heads/${first.branch}`, baseCommit: first.checkout.commit });
+		assert.equal(git(repo, "merge-base", tip, side.baseCommit), side.baseCommit);
+		const refused = await call("integrate", { ...side.merge, createIntegration: false, expectedHead: tip });
+		assert.match(refused.text, /not the verified tip/iu);
+		assert.equal(git(repo, "rev-parse", baseRef), tip);
+		const merged = await call("integrate", request);
+		assert.equal(merged.error, false, merged.text);
+		const release = { ...next.checkout, requestId: "reviewed", expectedHead: git(repo, "rev-parse", baseRef) };
+		assert.match((await call("release", release)).text, /missing evidence/iu);
+		git(integration, "commit", "-qm", "external change", "--allow-empty");
+		const moved = git(repo, "rev-parse", baseRef), before = git(repo, "worktree", "list", "--porcelain");
+		assert.match((await call("integrate", request)).text, /base ref changed/iu);
+		for (const expectedHead of [release.expectedHead, moved]) {
+			assert.match((await call("release", { ...release, expectedHead })).text, /base ref changed/iu);
+		}
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+		assert.equal(git(next.cwd, "rev-parse", "HEAD"), next.checkout.commit);
+	});
+
+	it("does not grant release through ancestry or follow an unrelated ref to the same verified tip", async t => {
+		const { repo, baseRef, tip, next, writer, call } = await dependentFixture(t);
+		git(repo, "branch", "taskbase", tip);
+		const other = await writer("other", "other", { baseRef: "refs/heads/taskbase", baseCommit: tip });
+		git(other.cwd, "merge", "--no-ff", "--no-edit", next.checkout.commit);
+		const request = { ...other.merge, commit: git(other.cwd, "rev-parse", "HEAD"), createIntegration: false, policy: "ff" };
+		const result = await call("integrate", request);
+		assert.equal(result.error, false, result.text);
+		const expectedHead = git(repo, "rev-parse", baseRef);
+		assert.equal(git(repo, "merge-base", next.checkout.commit, expectedHead), next.checkout.commit);
+		const unapproved = await call("release", { ...next.checkout, expectedHead, requestId: "reviewed" });
+		assert.match(unapproved.text, /base changed|not merged/iu);
+		git(repo, "update-ref", "refs/heads/taskbase", expectedHead, tip);
+		assert.match((await call("integrate", request)).text, /base ref changed/iu);
+		assert.equal(git(next.cwd, "rev-parse", "HEAD"), next.checkout.commit);
+		assert.equal(git(other.cwd, "rev-parse", "HEAD"), request.commit);
+	});
+
+	it("rejects rewritten history and replaced grants even when the integration tip still matches", async t => {
+		const { repo, baseRef, first, next, request, call } = await dependentFixture(t);
+		const merge = { ...request, policy: "ff-only" };
+		const result = await call("integrate", merge);
+		assert.equal(result.error, false, result.text);
+		assert.equal(git(repo, "rev-parse", baseRef), next.checkout.commit);
+		const file = path.join(path.dirname(next.handoffPath), ".integration.json");
+		const history = JSON.parse(fs.readFileSync(file, "utf8")), [start, end] = history.steps;
+		const before = git(repo, "worktree", "list", "--porcelain");
+		// A pre-upgrade root is still valid, but cannot stand in for a dependent grant.
+		const legacyRoot = { ...start, grantDigest: undefined }, unbound = { ...end, grantDigest: undefined };
+		fs.writeFileSync(file, JSON.stringify({ ...history, steps: [legacyRoot, end] }));
+		assert.match((await call("integrate", merge)).text, /already integrated/iu);
+		for (const changes of [
+			{ steps: [{ ...start, after: undefined }, end] },
+			{ steps: [{ ...legacyRoot, commit: next.checkout.commit }, end] },
+			{ steps: [start, { ...end, policy: "no-ff" }] },
+			{ steps: [{ ...start, runId: randomUUID() }, end] },
+			{ steps: [start, unbound] },
+			{ baseCommit: end.before, steps: [unbound] },
+		]) {
+			fs.writeFileSync(file, JSON.stringify({ ...history, ...changes }));
+			const blocked = await call("integrate", merge);
+			assert.equal(blocked.error, true, blocked.text);
+		}
+		fs.writeFileSync(file, JSON.stringify(history));
+		for (const item of [first, next]) {
+			const original = fs.readFileSync(item.handoffPath, "utf8"), changed = JSON.parse(original);
+			changed.groups[0].taskWorktree.writerId = randomUUID();
+			fs.writeFileSync(item.handoffPath, JSON.stringify(changed));
+			const blocked = await call("integrate", merge);
+			assert.equal(blocked.error, true, blocked.text);
+			fs.writeFileSync(item.handoffPath, original);
+		}
+		assert.match((await call("integrate", merge)).text, /already integrated/iu);
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+	});
+
+	it("releases a dependent task only with separate approval after both parallel results", { skip: process.platform !== "win32" }, async t => {
+		const { root, repo, integration, integrationBranch, baseCommit, writer, call, allowRemoval } = await fixture(t);
+		const { settle } = isolatedHost(t, root);
+		const api = await writer("api"), ui = await writer("ui");
+		const baseRef = `refs/heads/${integrationBranch}`;
+		let tip = baseCommit;
+		for (const item of [api, ui]) {
+			const merged = await call("integrate", { ...item.merge, createIntegration: item === api, expectedHead: tip });
+			assert.equal(merged.error, false, merged.text);
+			tip = git(repo, "rev-parse", baseRef);
+		}
+		const next = await writer("next", "next", { baseRef, baseCommit: tip });
+		for (const item of [api, ui]) assert.equal(fs.readFileSync(path.join(next.cwd, item.task), "utf8"), `${item.task} work`);
+		const { requestId } = await settle(next);
+		assert.match((await call("release", { ...next.checkout, requestId })).text, /not merged/iu);
+		const merged = await call("integrate", { ...next.merge, createIntegration: false });
+		assert.equal(merged.error, false, merged.text);
+		const expectedHead = git(repo, "rev-parse", baseRef), request = { ...next.checkout, expectedHead, requestId };
+		assert.equal(git(integration, "show", "-s", "--format=%P"), `${tip} ${next.checkout.commit}`);
+		assert.match((await call("release", { ...request, authorized: false })).text, /authorization/iu);
+		assert.match((await call("release", { ...request, expectedHead: tip })).text, /base changed/iu);
+		assert.match((await call("release", { ...request, requestId: randomUUID() })).text, /evidence/iu);
+		assert.equal(git(next.cwd, "rev-parse", "HEAD"), next.checkout.commit);
+		allowRemoval(next.task);
+		const released = await call("release", request);
+		assert.equal(released.error, false, released.text);
+		assert.match((await call("release", request)).text, /already released/iu);
+		assert.ok(!fs.existsSync(next.cwd));
+		assert.equal(git(repo, "rev-parse", next.branch), next.checkout.commit);
+		assert.equal(git(repo, "rev-parse", baseRef), expectedHead);
+		assert.equal(git(repo, "rev-parse", "HEAD"), baseCommit);
 	});
 
 	it("integrates two real task commits in parent order without modifying the parent or retiring either writer", async t => {

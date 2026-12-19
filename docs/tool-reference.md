@@ -771,6 +771,8 @@ subagent_worktree({ op: "integrate", checkout: {
 
 The first call creates a **new** branch and dedicated `.integration` checkout alongside the task checkouts. For each next call omit `createIntegration`, use the last verified integration HEAD as `expectedHead`, and choose `ff-only`, `ff` or `no-ff`. The parent checkout does not move. On conflict, drift, a busy repository or an uncertain result, stop and inspect the retained worktree and records. No automatic reset, retry or conflict resolution.
 
+Keep `baseCommit` pinned to the task's own allocation: the original base for parallel tasks, or the verified integration tip used to start a dependent task (for example, `baseRef: "refs/heads/integrate/s1"`). Never replace it with a later HEAD. An identical integration request keeps its original `expectedHead`; release uses the reviewed final HEAD. Only recorded integrations can explain movement of that integration ref.
+
 After reviewing the final integration HEAD and separately approving removal, use the exact `request=` from the parent report, not a supervisor question ID:
 
 ```js
