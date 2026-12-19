@@ -211,6 +211,10 @@ const SubagentParamProperties = {
 	isolation: Type.Optional(Type.String({ enum: ["none", "worktree"], description: "Shared cwd or managed git worktrees." })),
 	worktree: Type.Optional(Type.Boolean({ description: "Isolate each workflow child in a managed git worktree; child worktree:false overrides default." })),
 	baseRef: Type.Optional(Type.String()),
+	taskWorktrees: Type.Optional(Type.Object({
+		spec: Type.String(), baseCommit: Type.String({ pattern: "^[a-f0-9]{40}([a-f0-9]{24})?$" }),
+		keys: Type.Array(Type.String(), { minItems: 1 }),
+	}, { additionalProperties: false })),
 	lane: Type.Optional(WorkflowLaneMetadata),
 	context: Type.Optional(Type.String({
 		enum: ["fresh", "fork", "profile"],

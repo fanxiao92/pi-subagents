@@ -1863,6 +1863,8 @@ export interface HerdrLocalMachineReference {
 		marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null;
 		delivery?: { pid: number; observedAt: number; completionOwnerId: string; resultsDir: string };
 	};
+	/** Parallel writer: the bridge must observe the reserved branch at this base before receiving a prompt. */
+	taskCheckout?: { branch: string; baseCommit: string };
 	session?: string;
 	cwd: string;
 }
@@ -2102,6 +2104,8 @@ export interface AsyncStatus {
 		provider?: ManagedWorktreeProvider;
 		/** Display-only naming evidence copied at launch; handoff remains authoritative. */
 		naming?: WorktreeNaming;
+		/** Display-only native Tab reservation. Unlike runId, this does not prove dispatch. */
+		herdrLaunchRunId?: string;
 		/** Child run identity for workflow capacity reconciliation. */
 		runId?: string;
 		/** True only when this workflow child owns a detached async runner. */
