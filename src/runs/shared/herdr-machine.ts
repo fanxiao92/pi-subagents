@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExternalProcessStatus, HerdrCoreLocalMachineReference, HerdrCoreRemoteMachineReference, HerdrLocalMachineReference, HerdrMachineReference, PlacementMachineReference } from "../../shared/types.ts";
 import { getAgentDir, getProjectConfigDir } from "../../shared/utils.ts";
+import { DIRS } from "../../shared/types.ts";
+import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
 import { CODE_OWNED_EXTERNAL_CLI_ADAPTER_IDS } from "./external-cli-contract.ts";
 import type { runExternalCli } from "./external-cli-runner.ts";
 import { herdrLocalEnv, parseHerdrEndpoint, SocketRpcClient } from "./herdr-connection.ts";
@@ -314,7 +316,8 @@ export async function resolveWindowsHerdrPlacement(input: { cwd: string; stepCwd
 		try {
 			const marker = windowsHerdrMarker(socket);
 			await verifyWindowsControl(socket, marker);
-			return { provider: "herdr", id: "local", socket, ...(named ? { session } : {}), cwd: launchCwd, windowsParent: { ...identity, marker } };
+			const delivery = { pid: process.pid, observedAt: Date.now(), completionOwnerId: currentCompletionOwnerId(), resultsDir: DIRS.results };
+			return { provider: "herdr", id: "local", socket, ...(named ? { session } : {}), cwd: launchCwd, windowsParent: { ...identity, marker, delivery } };
 		} catch (error) {
 			const reason = /check:\d+:[A-Za-z]+/u.exec(String(error))?.[0] ?? "server marker or security API";
 			return `Cannot verify the Herdr server owner (${reason}). Restart Pi in the intended local session.`;

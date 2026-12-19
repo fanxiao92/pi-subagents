@@ -1,3 +1,4 @@
+import { isHerdrManualRequestId } from "../shared/herdr-pi-protocol.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
 import { inheritedSessionIds } from "../../shared/session-succession.ts";
 import { OWNING_SESSION_COMPLETION_OWNER } from "../../shared/completion-owner.ts";
@@ -20,12 +21,21 @@ export interface ResultDeliveryOwnership {
 
 /** A session file can be inherited. A Windows Tab receipt also requires the original Pi UUID. */
 export function matchesTabReceipt(result: CompletionNotification, parentId: string | null | undefined): boolean {
-	const receipt = result.results?.length === 1 ? result.results[0]?.nativeMachine?.receipt : undefined;
-	if (!receipt) return true;
-	return !!parentId && receipt.parentSessionId === parentId
-		&& !!receipt.runId && receipt.runId === (result.id ?? result.runId) && (result.runId == null || receipt.runId === result.runId)
-		&& !!receipt.nativeSessionId && receipt.nativeSessionId !== parentId && !!receipt.requestId
-		&& (!result.success || (receipt.state === "settled" && receipt.acceptanceObserved === true));
+	const child = result.results?.length === 1 ? result.results[0] : undefined;
+	const machine = child?.nativeMachine, receipt = machine?.receipt;
+	const handback = isHerdrManualRequestId(result.id) || isHerdrManualRequestId(result.runId);
+	if (!receipt) return !handback;
+	if (!parentId || receipt.parentSessionId !== parentId || !receipt.runId || !receipt.requestId
+		|| !receipt.nativeSessionId || receipt.nativeSessionId === parentId
+		|| (result.success && (receipt.state !== "settled" || receipt.acceptanceObserved !== true))) return false;
+	// A retained Pi publishes a separate indexed result per manual turn. Both delivery ids
+	// identify that request; the child and its receipt still identify the original task.
+	if (handback) return result.id === receipt.requestId && result.runId === receipt.requestId
+		&& child?.runId === receipt.runId && receipt.runId !== receipt.requestId
+		&& machine.provider === "herdr" && machine.machineId === "local" && result.source !== "foreground"
+		&& result.mode === "single" && result.state === "complete" && result.success === true && child.success === true;
+	// This also covers a manual turn settled by a still-attached runner, not a second wake.
+	return receipt.runId === (result.id ?? result.runId) && (result.runId == null || receipt.runId === result.runId);
 }
 
 // A dead process cannot come back, so only that verdict is kept.

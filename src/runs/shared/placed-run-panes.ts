@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { PlacementMachineReference } from "../../shared/types.ts";
 import type { HerdrRunIdentity } from "./herdr-placed-run.ts";
 import { placedRunJournalDir } from "./placed-run-owner.ts";
+import { validateHerdrPiRunId } from "./herdr-pi-protocol.ts";
 import type { PlacementMachineAccess, PlacementPaneHost, PlacementSockets } from "./placement-host.ts";
 
 /** A pane a placed run recorded (PlacedRunOwner.journal). */
@@ -39,6 +40,14 @@ function parseRecord(file: string): PlacedRunPaneRecord | undefined {
 		throw new Error(`Placed-run journal record ${file} is malformed.`);
 	}
 	return { file, identity: identity as HerdrRunIdentity, machine: raw.machine as PlacementMachineReference, sourceRunId: raw.sourceRunId, ...(typeof raw.sessionFile === "string" ? { sessionFile: raw.sessionFile } : {}), state: typeof raw.state === "string" ? raw.state : "ready" };
+}
+
+/** Inspect only the named bridge: another run's unreadable record cannot release or block its hold. */
+export function recordedHerdrPane(runId: string): PlacedRunPaneRecord | undefined {
+	const file = path.join(placedRunJournalDir(), `${validateHerdrPiRunId(runId)}.json`);
+	const stat = fs.lstatSync(file);
+	if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 64 * 1024) return;
+	return parseRecord(file);
 }
 
 /**
