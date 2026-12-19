@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createEventBus } from "../support/helpers.ts";
-import { hostRecheckedPair, recoveryFixture } from "../support/windows-herdr-recovery.ts";
+import { assertRecoveryPanes, hostRecheckedPair, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 import { registerSubagentRpcBridge, SUBAGENT_RPC_REQUEST_EVENT, subagentRpcReplyEvent, type SubagentRpcReplyEnvelope } from "../../src/extension/rpc.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -18,6 +18,24 @@ import { createAsyncJobTracker } from "../../src/runs/background/async-job-track
 import { buildAsyncStatusSnapshotForState } from "../../src/runs/background/async-status-snapshot.ts";
 import { closePlacedRunPanes, openPlacedRunPanes } from "../../src/runs/shared/placed-run-panes.ts";
 import type { SubagentState } from "../../src/shared/types.ts";
+
+// wA has nine prebuilt workspaces plus the parent. Only the child is new.
+for (const [workspace, initial] of [["w1", 1], ["wA", 10]] as const) {
+	const spawn = 'event="pane.spawned"\n', prompt = 'method="agent.prompt"\n';
+	const setup = spawn.repeat(initial), dispatch = setup + prompt;
+	test(`recovery panes: ${workspace} allows one new pane across all prompts, never a split`, () => {
+		assertRecoveryPanes(initial, dispatch + spawn + prompt);
+		assert.throws(() => assertRecoveryPanes(initial, dispatch), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, dispatch + spawn + prompt + spawn + 'method="pane.close"\n'), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, dispatch + 'method="pane.split"\n' + spawn), assert.AssertionError);
+	});
+
+	test(`recovery panes: ${workspace} rejects a misleading total when setup or dispatch evidence is missing`, () => {
+		assert.throws(() => assertRecoveryPanes(initial, spawn.repeat(initial - 1) + prompt + spawn + spawn), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, setup + spawn + prompt), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, setup + spawn), assert.AssertionError);
+	});
+}
 
 test("host recheck needs the final parent PID's own acknowledgement then pair after its bind", () => {
 	const bind = (pid: number) => ({ status: "host-bind", pid });

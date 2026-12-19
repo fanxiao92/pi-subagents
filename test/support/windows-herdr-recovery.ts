@@ -10,6 +10,16 @@ type Observation = { status: string; id?: string; parent?: string; child?: strin
 type Agent = { pane_id: string; terminal_id: string; workspace_id: string; tab_id: string; name?: string; agent_session?: object };
 type Snapshot = { focused_pane_id: string; agents: Agent[]; tabs: { tab_id: string }[] };
 
+export function assertRecoveryPanes(initialPaneCount: number, log: string) {
+	assert.equal(log.includes('method="pane.split"'), false, "recovery must not request a split");
+	// The first prompt dispatches the task. Count every spawn since then, even if a duplicate later closed.
+	const dispatch = log.indexOf('method="agent.prompt"');
+	assert.notEqual(dispatch, -1, "missing recovery dispatch in the server log");
+	const spawns = (events: string) => events.match(/event="pane\.spawned"/gu)?.length ?? 0;
+	assert.equal(spawns(log.slice(0, dispatch)), initialPaneCount, "setup must match the pre-dispatch snapshot");
+	assert.equal(spawns(log.slice(dispatch)), 1, "recovery must spawn exactly one child pane");
+}
+
 export function hostRecheckedPair(trace: Observation[], pid: number | undefined, since = 0) {
 	if (!pid) return false;
 	const bind = trace.findLastIndex(e => e.status === "host-bind" && e.pid === pid);

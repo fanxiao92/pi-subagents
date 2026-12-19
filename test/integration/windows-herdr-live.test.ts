@@ -13,7 +13,7 @@ import { acquireTaskWorktree } from "../../src/runs/shared/worktree.ts";
 import { readParallelHandoffManifest, taskHandoffPath } from "../../src/runs/shared/parallel-handoff.ts";
 import type { SingleResult } from "../../src/shared/types.ts";
 import { continuationFixture } from "../support/windows-herdr-continuation.ts";
-import { recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
+import { assertRecoveryPanes, recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 import { startupProbe } from "../support/windows-herdr-startup.ts";
 
 // Opt in only. The Pi CLIs, Herdr TUI server, tool calls and Git checkouts are real.
@@ -506,6 +506,7 @@ export default function(pi) {
 		if (await ready(active, "parent")) return current;
 	}, "the same named parent ready to accept one prompt");
 	assert.equal(initial.focused_pane_id, pane);
+	if (recovery) assert.equal(initial.panes.length, initial.workspaces.length, "expected one initial pane per recovery workspace");
 	const text = fixture?.prompt ?? (parallel ? "Delegate both changes together." : "Delegate one evidence check.");
 	await rpc.call("agent.prompt", { target: pane, text });
 	if (scenario === "in-flight") {
@@ -591,8 +592,7 @@ export default function(pi) {
 			t.diagnostic(`offline handback ${held.runId}/${held.requestId}: indexed before exit ${pid}, recovered and acknowledged once by ${replacement}; same child ${original.pane_id}`);
 		}
 		const log = fs.readFileSync(path.join(path.dirname(socket), "herdr-server.log"), "utf8");
-		assert.equal(log.includes('method="pane.split"'), false);
-		assert.equal(log.match(/event="pane\.spawned"/gu)?.length, 2);
+		assertRecoveryPanes(initial.panes.length, log);
 		return;
 	}
 	if (fixture) {
