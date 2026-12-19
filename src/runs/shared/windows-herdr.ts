@@ -153,7 +153,7 @@ export function windowsBridgePath(dir: string, runId: string): string {
 }
 
 /** Private, turn-specific proof. Never add these fields to the delivery receipt or machine result. */
-export function taskRecoveryDigest(identity: HerdrRunIdentity, machine: PlacementMachineReference, receipt: object, git: HerdrRemoteGitStatus): string {
+export function taskRecoveryDigest(identity: HerdrRunIdentity, machine: PlacementMachineReference, receipt: object, git: HerdrRemoteGitStatus, launch: object): string {
 	const file = identity.sessionFile;
 	if (!file || !path.isAbsolute(file)) throw new Error("Missing recovery transcript.");
 	const stat = fs.lstatSync(file);
@@ -163,7 +163,7 @@ export function taskRecoveryDigest(identity: HerdrRunIdentity, machine: Placemen
 	if (end < 0 || !data.subarray(end + 1).toString("utf8").trim()) throw new Error("Incomplete recovery transcript.");
 	const header = JSON.parse(data.subarray(0, end).toString("utf8"));
 	if (header.type !== "session" || header.id !== identity.nativeSessionId || header.cwd !== identity.cwd) throw new Error("Recovery transcript identity changed.");
-	return stableJsonDigest({ identity, machine, receipt, git, transcript: createHash("sha256").update(data).digest("hex") });
+	return stableJsonDigest({ identity, machine, receipt, git, launch, transcript: createHash("sha256").update(data).digest("hex") });
 }
 
 export function readWindowsRecord(dir: string, file: "owner.json" | "manifest.json" | "launch.json" | "receipt.json" | "control.json" | "task-recovery.json"): Record<string, unknown> {

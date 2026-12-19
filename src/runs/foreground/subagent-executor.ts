@@ -64,6 +64,7 @@ import { canPreferFork, createForkContextResolver, resolveSubagentLaunchContext 
 import { createPrunedForkSessionWriter } from "../../shared/pruned-fork.ts";
 import { resolveCurrentSessionId } from "../../shared/session-identity.ts";
 import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
+import { tabControlDenied } from "../shared/run-ownership.ts";
 import { assertJsonSchemaObject, SUBAGENT_ASYNC_COMPLETE_EVENT } from "../../shared/types.ts";
 import { resolveConfigDefaultTimeoutMs } from "../../extension/config.ts";
 import { applyIntercomBridgeToAgent, INTERCOM_BRIDGE_MARKER, resolveIntercomBridge, resolveIntercomSessionTarget, resolveSubagentIntercomTarget, type IntercomBridgeState } from "../../intercom/intercom-bridge.ts";
@@ -1172,6 +1173,7 @@ function resolveResumeTarget(params: SubagentParamsLike, state: SubagentState, o
 			source: "async",
 			...resolveAsyncResumeTarget(asyncParams, {}, compactOptional<NonNullable<Parameters<typeof resolveAsyncResumeTarget>[2]>>({
 				requireSessionFile: options.asyncRequireSessionFile,
+				tabController: state,
 				sessionId: state.currentSessionId ?? undefined,
 			})),
 		};
@@ -1309,7 +1311,7 @@ function interruptAsyncRun(
 	const target = location?.asyncDir ? { asyncId: location.resolvedId ?? runId, asyncDir: location.asyncDir } : state.asyncJobs.get(runId);
 	if (!target) return null;
 	const status = reconcileAsyncRun(target.asyncDir, omitUndefinedProperties({ kill })).status;
-	if (!status || status.state !== "running" || typeof status.pid !== "number") {
+	if (!status || tabControlDenied(status, target.asyncId, state) || status.state !== "running" || typeof status.pid !== "number") {
 		return {
 			content: [{ type: "text", text: `No running async run with an interrupt-capable pid was found for '${runId}'.` }],
 			isError: true,
@@ -5431,6 +5433,7 @@ function parallelTaskCheckouts(plan: NonNullable<SubagentParamsLike["taskWorktre
 	const checkouts = new Map<string, TaskCheckout>();
 	const evidence: string[] = [];
 	return {
+		parentSessionId,
 		evidence,
 		summary() { return evidence.length ? ` ${evidence.join(" ")}` : ""; },
 		async admit(calls: { key: string }[], signal: AbortSignal, deadlineAt?: number) {
@@ -6159,11 +6162,13 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				deps.state.workflowControllers.set(workflowRunId, controller);
 				workflowCapacity?.markWorkflowStarted();
 				if (workflowCapacity) deps.state.activeAsyncCapacity = getActiveAsyncCapacitySnapshot(currentSessionId, resolveMaxActiveAsyncRunsPerSession(deps.config.maxActiveAsyncRunsPerSession), { liveWorkflowRunIds: new Set(deps.state.workflowControllers.keys()), abandonedSlotReleaseAfterMs: resolveAbandonedSlotReleaseAfterMs(deps.config.capacity?.abandonedSlotReleaseAfterMs) });
+				const workflowProcess = currentRecordedPid();
 				let status: AsyncStatus = {
 					runId: workflowRunId,
 					toolCallId,
 					sessionId: currentSessionId ?? undefined,
 					completionOwnerId,
+					...(taskBatch ? { herdrParentSessionId: taskBatch.parentSessionId, completionOwnerProcess: workflowProcess } : {}),
 					mode: "workflow",
 					state: "running",
 					startedAt,
@@ -6172,7 +6177,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					cwd: workflowCwd,
 					...(workflowSessionRoot ? { sessionRoot: workflowSessionRoot } : {}),
 					...(requestParams.scheduleOrigin ? { scheduleOrigin: requestParams.scheduleOrigin } : {}),
-					...currentRecordedPid(),
+					...workflowProcess,
 					...(workflowCapabilityCeiling ? { admissionCapabilityCeiling: workflowCapabilityCeiling } : {}),
 					steps: [],
 					...(workflowPreflight ? { preflight: workflowPreflight } : {}),
@@ -6346,7 +6351,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 						let resultPublished = false;
 						settleResultPublication = (published) => { resultPublished = published; };
 						pendingResultPublication = undefined;
-						runPersistence.write(resultPath, payload);
+						runPersistence.write(resultPath, taskBatch ? { ...payload, completionOwnerProcess: workflowProcess } : payload);
 						// Only capacity deferral yields; ordinary publication remains synchronous.
 						if (!resultPublished) pendingResultPublication = new Promise<boolean>((resolve) => { settleResultPublication = resolve; });
 						return true;
@@ -6376,6 +6381,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					status.currentStep = runningSteps.length === 1 ? steps.indexOf(runningSteps[0]!) : undefined;
 				};
 				const workflowJob: AsyncJobState = { asyncId: workflowRunId, asyncDir, toolCallId, cwd: workflowCwd, ...(workflowSessionRoot ? { sessionRoot: workflowSessionRoot } : {}), status: "running", sessionId: currentSessionId ?? undefined, mode: "workflow", agents: [], steps: [], ...(workflowPreflight ? { preflight: workflowPreflight } : {}), startedAt, updatedAt: startedAt, ...(requestParams.scheduleOrigin ? { scheduleOrigin: requestParams.scheduleOrigin } : {}), ...(timeout !== undefined ? { timeoutMs: timeout, deadlineAt: startedAt + timeout } : {}), workflow: status.workflow, workflowChildren: status.workflowChildren };
+				if (taskBatch) workflowJob.herdrWorkflow = true;
 				deps.state.asyncJobs.set(workflowRunId, workflowJob);
 				deps.state.fleetJobs ??= new Map();
 				deps.state.fleetJobs.set(workflowRunId, workflowJob);
@@ -8007,6 +8013,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					if (!asyncJob?.asyncDir) return { content: [{ type: "text", text: `Status file not found for async workflow '${workflowRunId}'.` }], isError: true, details: { mode: "management", results: [] } };
 					const status = readStatus(asyncJob.asyncDir);
 					if (!status) return { content: [{ type: "text", text: `Status file not found for async workflow '${workflowRunId}'.` }], isError: true, details: { mode: "management", results: [] } };
+					if (tabControlDenied(status, workflowRunId, deps.state)) return { content: [{ type: "text", text: `Workflow '${workflowRunId}' requires its original Windows Tab controller.` }], isError: true, details: { mode: "management", results: [] } };
 					const resolution = resolveAsyncStatusChild(status, paramsWithResolvedCwd.childId);
 					if (!resolution.ok) return { content: [{ type: "text", text: resolution.message }], isError: true, details: { mode: "management", results: [] } };
 					if (!isStoppableAsyncStatusStep(resolution.child.step)) return { content: [{ type: "text", text: `Child '${paramsWithResolvedCwd.childId}' in async run '${workflowRunId}' is ${resolution.child.step.status}; stop only supports pending or running children.` }], isError: true, details: { mode: "management", results: [] } };

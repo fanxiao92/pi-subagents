@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { TestContext } from "node:test";
+import { currentCompletionOwnerId } from "../../src/shared/completion-owner.ts";
+import { currentRecordedPid } from "../../src/runs/background/boot-id.ts";
 import { herdrPaneHost } from "../../src/runs/shared/herdr-pane-host.ts";
 import { type BridgeChannel, HerdrPiSession } from "../../src/runs/shared/herdr-placed-run.ts";
 import { herdrPiRunDir, type HerdrPiFrame } from "../../src/runs/shared/herdr-pi-protocol.ts";
@@ -44,7 +46,9 @@ export function isolatedHost(t: TestContext, root: string) {
 		const save = (name: string, value: object) => fs.writeFileSync(file(name), JSON.stringify(value));
 		const pipe = `pi-subagents-${bridgeId}-${"1".repeat(48)}`;
 		save("owner.json", { runId: bridgeId, pipe });
-		save("launch.json", { ...pane, runId: bridgeId, sourceRunId: item.runId, parentSessionId, socket, marker });
+		const launch = { ...pane, runId: bridgeId, sourceRunId: item.runId, parentSessionId, socket, marker,
+			launcherId: currentCompletionOwnerId(), launcherProcess: currentRecordedPid() };
+		save("launch.json", launch);
 		save("manifest.json", { runId: bridgeId, nativeSessionId, pid: writerPid, socketPath: `\\\\.\\pipe\\${pipe}` });
 		const message = { role: "assistant", content: [{ type: "text", text: "private output" }], stopReason: "stop" };
 		const transcript = [JSON.stringify({ type: "session", id: nativeSessionId, cwd }), JSON.stringify({ type: "message", message }), ""].join("\n");
@@ -73,7 +77,7 @@ export function isolatedHost(t: TestContext, root: string) {
 		const receipt = session.machineEvidence.receipt!;
 		assert.equal(receipt.state, "settled");
 		assert.deepEqual(JSON.parse(fs.readFileSync(file("receipt.json"), "utf8")), receipt);
-		return { save, file, sessionFile, transcript, receipt, requestId, pane, identity, machine };
+		return { save, file, sessionFile, transcript, receipt, requestId, pane, identity, machine, launch };
 	}
 	return { host, settle };
 }

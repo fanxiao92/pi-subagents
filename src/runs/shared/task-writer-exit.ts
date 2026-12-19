@@ -78,7 +78,7 @@ function readEvidence(task: TaskWriter) {
 		|| manifest.runId !== runId || manifest.nativeSessionId !== nativeSessionId || manifest.pid !== writerPid
 		|| manifest.socketPath !== windowsBridgePath(runtimeDir, runId) || receipt.runId !== task.runId || receipt.parentSessionId !== current.id
 		|| receipt.nativeSessionId !== nativeSessionId || receipt.requestId !== task.requestId || receipt.state !== "settled" || receipt.acceptanceObserved !== true
-		|| !isDeepStrictEqual(recovery, { version: 1, digest: taskRecoveryDigest(identity, machine, receipt, git) })) {
+		|| !isDeepStrictEqual(recovery, { version: 1, digest: taskRecoveryDigest(identity, machine, receipt, git, launch) })) {
 		throw new ExitBlocker("Missing evidence or changed request, commit, session or recovery transcript; preserved.");
 	}
 	return { machine, parent: machine.windowsParent, identity, sessionFile, writerPid, runnerPid, digest: stableJsonDigest({ record, launch, manifest, receipt, recovery, control }) };

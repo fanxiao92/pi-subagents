@@ -7,6 +7,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe, it, type TestContext } from "node:test";
 import { rareFronts } from "../../src/extension/rare-tools.ts";
+import { claimTabNotice } from "../../src/runs/background/result-delivery-ownership.ts";
 import { acquireTaskWorktree } from "../../src/runs/shared/worktree.ts";
 import { makeMinimalCtx } from "../support/helpers.ts";
 import { isolatedHost } from "../support/task-writer.ts";
@@ -186,6 +187,38 @@ describe("native task worktree management", () => {
 			assert.doesNotMatch(result.text, /window active/iu);
 			assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
 		}
+	});
+
+	it("delivers the original foreground receipt independently of release proof, but rejects a changed private launcher", { skip: process.platform !== "win32" }, async t => {
+		const { root, repo, integration, writer, call } = await fixture(t);
+		const { settle } = isolatedHost(t, root);
+		const item = await writer("api"), { receipt, launch, file, save } = await settle(item);
+		const merged = await call("integrate", item.merge);
+		assert.equal(merged.error, false, merged.text);
+		const state = { currentSessionId: item.parentSessionId, completionOwnerId: launch.launcherId };
+		const claim = () => claimTabNotice(root, state, { runId: item.runId, status: "completed", source: "foreground",
+			nativeMachine: { provider: "herdr", machineId: "local", receipt } }, item.parentSessionId);
+		const checkout = { ...item.checkout, expectedHead: git(integration, "rev-parse", "HEAD"), requestId: receipt.requestId };
+		const inventory = git(repo, "worktree", "list", "--porcelain"), handoff = fs.readFileSync(item.handoffPath, "utf8");
+		forbidRemoval(t);
+		const proof = file("task-recovery.json");
+		fs.renameSync(proof, `${proof}.retained`);
+		const notice = claim();
+		assert.ok(notice, "a missing release proof must not invalidate the delivery receipt");
+		notice.release();
+		assert.match((await call("release", checkout)).text, /missing evidence/iu);
+		fs.renameSync(`${proof}.retained`, proof);
+		const original = claim();
+		assert.ok(original, "private proof and original receipt must coexist");
+		original.release();
+		save("launch.json", { ...launch, launcherId: randomUUID() });
+		assert.equal(claim(), undefined, "another live launcher cannot claim this notice");
+		const refused = await call("release", checkout);
+		assert.equal(refused.error, true, refused.text);
+		assert.match(refused.text, /evidence|launcher/iu);
+		assert.deepEqual(JSON.parse(fs.readFileSync(file("receipt.json"), "utf8")), receipt);
+		assert.equal(fs.readFileSync(item.handoffPath, "utf8"), handoff);
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), inventory);
 	});
 
 	it("preserves the checkout after receipt or transcript drift, manual control, handback and missing private evidence", { skip: process.platform !== "win32" }, async t => {

@@ -2007,6 +2007,9 @@ export interface ExternalProcessStatus {
 
 export interface AsyncStatus {
 	herdrTab?: HerdrTab;
+	/** Private Windows launch bindings. Public Tab handles are not an ownership proof. */
+	herdrParentSessionId?: string;
+	herdrBridgeRunId?: string;
 	/** Exact reference returned by successful current workflow receipt publication. */
 	workflowReceiptPath?: string;
 	lifecycleArtifactVersion?: SubagentLifecycleArtifactVersion;
@@ -2200,6 +2203,8 @@ export type AsyncJobStep = Omit<NonNullable<AsyncStatus["steps"]>[number], "time
 
 export interface AsyncJobState {
 	herdrTab?: HerdrTab;
+	/** A checkout coordinator has Tab ownership rules but no pane of its own. */
+	herdrWorkflow?: true;
 	asyncId: string;
 	asyncDir: string;
 	/** Host tool-call id retained when it differs from the internal run id. */
@@ -2496,6 +2501,8 @@ export interface SubagentState {
 	asyncJobs: Map<string, AsyncJobState>;
 	/** Current-session active and recent async runs for the native fleet inspector. */
 	fleetJobs?: Map<string, AsyncJobState>;
+	/** Terminal observations for status only, never Fleet actions or live job tracking. */
+	recoveredTabRuns?: Map<string, { parentId: string; ownerId: string; jobs: readonly AsyncJobState[] }>;
 	/** Suppress dynamic status widgets while the fleet overlay owns the viewport. */
 	fleetInspectorOpen?: boolean;
 	/** Temporarily suppress dynamic widgets while Pi compacts the session. */

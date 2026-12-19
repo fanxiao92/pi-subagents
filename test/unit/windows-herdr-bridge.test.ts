@@ -11,6 +11,8 @@ import { createWindowsRuntime, verifyWindowsBridge, windowsBridgePath, windowsBr
 import { BridgeChannel, HerdrPiSession } from "../../src/runs/shared/herdr-placed-run.ts";
 import { HerdrTransportError } from "../../src/runs/shared/herdr-connection.ts";
 import { createNativeSupervisorChannel } from "../../src/intercom/native-supervisor-channel.ts";
+import { currentCompletionOwnerId } from "../../src/shared/completion-owner.ts";
+import { currentRecordedPid } from "../../src/runs/background/boot-id.ts";
 
 const runtime = { runId: "parent-run", agent: "worker", childIndex: 0, fanoutChild: false, depth: 1, maxDepth: 1, inheritProjectContext: true, inheritGlobalContext: true, inheritSkills: false, fast: false };
 const assistant = { role: "assistant", content: [{ type: "text", text: "this turn" }], stopReason: "stop" };
@@ -185,6 +187,8 @@ test("Windows: a task writer leaves the delivery receipt exactly equal to the na
 	});
 	const dir = fs.realpathSync.native(session.identity.runtimeDir);
 	const sessionFile = path.join(dir, "session.jsonl");
+	fs.writeFileSync(path.join(dir, "launch.json"), JSON.stringify({ runId: session.identity.runId, sourceRunId: runtime.runId,
+		parentSessionId: session.identity.parentSessionId, launcherId: currentCompletionOwnerId(), launcherProcess: currentRecordedPid() }));
 	fs.writeFileSync(sessionFile, [JSON.stringify({ type: "session", id: "native", cwd: dir }), JSON.stringify({ type: "message", message: assistant }), ""].join("\n"));
 	Object.assign(session.identity, { runtimeDir: dir, sessionFile, cwd: dir, writerPid: process.pid, runnerPid: null, machineId: "local" });
 	Object.assign(session.owner.machine, { id: "local", cwd: dir, windowsParent: { sessionId: "parent" }, taskCheckout: {
@@ -194,7 +198,7 @@ test("Windows: a task writer leaves the delivery receipt exactly equal to the na
 	assert.equal(receipt().state, "settled");
 	assert.deepEqual(receipt(), session.machineEvidence.receipt, "delivery and recovery compare the whole receipt");
 	assert.deepEqual(session.machineEvidence.final, finalGit);
-	assert.doesNotMatch(JSON.stringify(session.machineEvidence), /transcript|private-|writerPid|checkoutId|session\.jsonl/u);
+	assert.doesNotMatch(JSON.stringify(session.machineEvidence), /transcript|private-|writerPid|checkoutId|session\.jsonl|launcherId|launcherProcess/u);
 	assert.ok(fs.statSync(path.join(dir, "task-recovery.json")).size > 0);
 });
 
@@ -228,7 +232,8 @@ test("Windows: ignore stale and premature delivery; require this request's accep
 function parentChannel(t: TestContext, dir: string) {
 	const notices: string[] = [];
 	const channel = createNativeSupervisorChannel({ sendMessage: ({ content }: { content: string }) => notices.push(content) } as never,
-		{ supervisorOwnerSessionId: "parent", foregroundControls: new Map(), asyncJobs: new Map() } as never,
+		{ supervisorOwnerSessionId: "parent", currentSessionId: "parent.jsonl", asyncJobs: new Map(),
+			foregroundControls: new Map([[runtime.runId, { runId: runtime.runId, sessionId: "parent.jsonl" }]]) } as never,
 		{ getChannelDirs: () => ({ dirs: [dir] }) });
 	t.after(() => channel.dispose());
 	return { action: channel.runParentAction, notices };
@@ -314,6 +319,28 @@ test("Windows: only a live, matching native reply reaches the waiting child, onc
 	assert.equal(prompts.length, 1);
 });
 
+test("Windows: a reply arriving after read-only recovery cannot continue a waiting child", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const ready = Promise.withResolvers<void>();
+	const { session, receipt, deliveries, prompts } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		ready.resolve();
+	});
+	const { action } = parentChannel(t, session.supervisorDir!);
+	const attempt = assert.rejects(session.prompt("task"), /unknown/iu);
+	await ready.promise;
+	session.armReconnect(async () => {});
+	await session.reconnect();
+	await action({ action: "reply", replyTo: question.requestId, message: "late answer" });
+	t.mock.timers.tick(150);
+	assert.equal(deliveries.length, 0);
+	assert.equal(prompts.length, 1);
+	assert.equal(receipt().state, "waiting");
+	await session.dispose();
+	await attempt;
+});
+
 test("Windows: an acknowledged answer cannot turn pre-decision output into a delivery", async t => {
 	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
 	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
@@ -389,6 +416,24 @@ test("Windows: a second prompt cannot supersede the accepted request while a dec
 	assert.deepEqual(receipt(), first);
 	send("settled", { idle: true, pending: false, aborted: true });
 	await assert.rejects(attempt, /aborted/u);
+});
+
+test("Windows: a denied read-only abort cannot invalidate the original accepted turn", async t => {
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, prompts, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		ready.resolve(send);
+	});
+	const attempt = session.prompt("task");
+	const send = await ready.promise;
+	session.armReconnect(async () => {});
+	await session.reconnect();
+	await assert.rejects(session.abort(), /read-only/u);
+	send("event", { event: { type: "message_end", message: assistant } });
+	send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	await attempt;
+	assert.equal(receipt().state, "settled");
+	assert.equal(prompts.length, 1);
 });
 
 test("Windows: a late stop cannot target the retained Pi after the delegated turn", async t => {

@@ -7,6 +7,8 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import packageJson from "../../../package.json" with { type: "json" };
 import type { HerdrRemoteGitStatus, HerdrRequestReceipt, PlacementMachineReference } from "../../shared/types.ts";
 import { writePrivateAtomicJson } from "../../shared/atomic-json.ts";
+import { currentCompletionOwnerId } from "../../shared/completion-owner.ts";
+import { currentRecordedPid } from "../background/boot-id.ts";
 import type { ChildSession, ChildSessionEvent, ChildSessionFactory, ChildSessionLaunch } from "./child-session.ts";
 import { SUBAGENT_RUNNER_PID_ENV, type ChildRuntimeConfig } from "./child-runtime-config.ts";
 import { herdrPaneHost, HerdrPlacedRunOwner, retainedWindowsTab } from "./herdr-pane-host.ts";
@@ -16,7 +18,7 @@ import type { PlacementBridgeIdentity, PlacementPaneHost, PlacementReconnectChec
 import { RexPlacedRunOwner } from "./rex-pane-host.ts";
 import { ensureSupervisorChannelDir, extendedSupervisorDeadline } from "../../intercom/native-supervisor-channel.ts";
 import { editsLocalDisk } from "./rex-machine.ts";
-import { taskRecoveryDigest, windowsBridgeProof, windowsBridgeSecret } from "./windows-herdr.ts";
+import { readWindowsRecord, taskRecoveryDigest, windowsBridgeProof, windowsBridgeSecret } from "./windows-herdr.ts";
 import { HerdrTransportError } from "./herdr-connection.ts";
 import { PLACED_FORK_UNSUPPORTED, PLACED_RESTORE_UNSUPPORTED } from "./herdr-machine.ts";
 import { assertPlacedChildThinkingApplied } from "../../shared/child-strict-thinking.ts";
@@ -138,7 +140,7 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	}>();
 	bridgeForward: { close(): Promise<void> }; bridge: BridgeChannel; readonly requestedTools: string[] | undefined; readonly model: string | undefined; #evidenceCursor = 0; #reconnecting?: Promise<void>; #reconnectFactory?: () => Promise<void>; #reconnectFailure?: Error;
 	#replyTimer?: NodeJS.Timeout; readonly #repliesInFlight = new Set<string>(); readonly supervisorDir: string | undefined; readonly runtime: ChildRuntimeConfig; readonly owner: PlacedRunOwner<C>;
-	constructor(owner: PlacedRunOwner<C>, bridgeForward: { close(): Promise<void> }, bridge: BridgeChannel, requestedTools: string[] | undefined, model: string | undefined, runtime: ChildRuntimeConfig, initialGit?: HerdrRemoteGitStatus) { this.owner = owner; this.bridgeForward = bridgeForward; this.bridge = bridge; this.requestedTools = requestedTools; this.model = model; this.runtime = runtime; this.supervisorDir = runtime.supervisorChannelDir; this.#initialGit = initialGit; bridge.adopt((frame) => this.#frame(frame)); if (this.supervisorDir) { this.#replyTimer = setInterval(() => this.#deliverSupervisorReplies(this.supervisorDir!), 50); this.#replyTimer.unref?.(); } }
+	constructor(owner: PlacedRunOwner<C>, bridgeForward: { close(): Promise<void> }, bridge: BridgeChannel, requestedTools: string[] | undefined, model: string | undefined, runtime: ChildRuntimeConfig, initialGit?: HerdrRemoteGitStatus) { this.owner = owner; this.bridgeForward = bridgeForward; this.bridge = bridge; this.requestedTools = requestedTools; this.model = model; this.runtime = runtime; this.supervisorDir = runtime.supervisorChannelDir; this.#initialGit = initialGit; this.#adoptBridge(bridge); if (this.supervisorDir) { this.#replyTimer = setInterval(() => this.#deliverSupervisorReplies(this.supervisorDir!), 50); this.#replyTimer.unref?.(); } }
 	// Runs on a timer, where a throw or an unhandled rejection exits Pi. A reply that can't be read or delivered stays
 	// on disk for the next tick, once its earlier delivery has settled; a lost transport reaches the session through the
 	// bridge failure.
@@ -161,7 +163,9 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 				prompt.reject(new Error("Supervisor request expired before delivery was confirmed."));
 				return;
 			}
-			if (ask.sent) continue;
+			// A reply is input too. Keep the question and its normal expiry, but never
+			// release a queued answer to a transport restored for observation only.
+			if (ask.sent || this.#observationOnly || this.owner.snapshot?.connection === "unknown") continue;
 			const file = path.join(dir, "replies", `${id}.json`);
 			if (!fs.existsSync(file)) continue;
 			let reply: Record<string, unknown>;
@@ -181,20 +185,31 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	get host(): PlacementPaneHost<C> { return this.owner.host; }
 	get identity(): HerdrRunIdentity { return this.owner.identity!; } set identity(value: HerdrRunIdentity) { this.owner.identity = value; }
 	get connection(): C { return this.owner.connection; } set connection(value: C) { this.owner.connection = value; }
+	#adoptBridge(bridge: BridgeChannel) {
+		return bridge.adopt(frame => {
+			// A delayed callback from the retired pipe must not consume the new peer's replay cursor.
+			if (this.bridge === bridge) this.#frame(frame);
+		});
+	}
 	armReconnect(factory: () => Promise<void>) { this.#reconnectFactory = factory; const observed = this.bridge; observed.failure.catch(() => { if (this.bridge === observed) void this.reconnect(); }); }
 	get evidenceCursor() { return this.#evidenceCursor; }
 	async reconnect() {
 		if (this.#disposed || !this.#reconnectFactory || this.#reconnectFailure) return;
 		// Losing only the control subscription still leaves the single-client bridge occupied.
-		if (this.windowsLocal && !this.#reconnecting) this.bridge.close();
+		if (this.windowsLocal && !this.#reconnecting) {
+			this.#observationOnly = true;
+			this.bridge.close();
+		}
 		this.#reconnecting ??= this.#reconnectFactory().catch((error) => {
 			const unknown = this.#reconnectFailure = new Error(`Remote Pi reconciliation failed; task state is unknown: ${error instanceof Error ? error.message : String(error)}`);
 			for (const operation of this.#operations.values()) if (!operation.settled) { operation.settled = true; operation.reject(unknown); }
 		}).finally(() => { this.#reconnecting = undefined; });
 		await this.#reconnecting;
 	}
-	async replaceTransport(input: { connection: C; bridgeForward: { close(): Promise<void> }; bridge: BridgeChannel; unsubscribe: () => void; paneId: string; cursor: number; state: HerdrRunSnapshot["state"] }) { if (this.#disposed) { input.unsubscribe(); input.bridge.close(); await input.bridgeForward.close(); await input.connection.close(); return; } const old = { bridgeForward: this.bridgeForward, bridge: this.bridge }; this.bridgeForward = input.bridgeForward; this.bridge = input.bridge; this.identity = { ...this.identity, paneId: input.paneId }; this.#reconnectFailure = undefined; for (const frame of input.bridge.adopt((frame) => this.#frame(frame))) if (typeof frame.cursor === "number" && frame.cursor > this.#evidenceCursor) this.#frame(frame); for (const operation of this.#operations.values()) if (!operation.accepted && !operation.settled) { operation.settled = true; operation.reject(new Error("Remote operation was not accepted before transport loss; task state is unknown.")); } this.#evidenceCursor = Math.max(this.#evidenceCursor, input.cursor); const ownerReplacement = this.owner.replaceConnection({ connection: input.connection, unsubscribe: input.unsubscribe, paneId: input.paneId, state: input.state }); old.bridge.close(); await old.bridgeForward.close(); await ownerReplacement; if (this.#disposed) { await this.owner.cleanup(this.#aborted); return; } this.armReconnect(this.#reconnectFactory!); }
+	async replaceTransport(input: { connection: C; bridgeForward: { close(): Promise<void> }; bridge: BridgeChannel; unsubscribe: () => void; paneId: string; cursor: number; state: HerdrRunSnapshot["state"] }) { if (this.#disposed) { input.unsubscribe(); input.bridge.close(); await input.bridgeForward.close(); await input.connection.close(); return; } if (this.windowsLocal) this.#observationOnly = true; const old = { bridgeForward: this.bridgeForward, bridge: this.bridge }; this.bridgeForward = input.bridgeForward; this.bridge = input.bridge; this.identity = { ...this.identity, paneId: input.paneId }; this.#reconnectFailure = undefined; for (const frame of this.#adoptBridge(input.bridge)) if (typeof frame.cursor === "number" && frame.cursor > this.#evidenceCursor) this.#frame(frame); for (const operation of this.#operations.values()) if (!operation.accepted && !operation.settled) { operation.settled = true; operation.reject(new Error("Remote operation was not accepted before transport loss; task state is unknown.")); } this.#evidenceCursor = Math.max(this.#evidenceCursor, input.cursor); const ownerReplacement = this.owner.replaceConnection({ connection: input.connection, unsubscribe: input.unsubscribe, paneId: input.paneId, state: input.state }); old.bridge.close(); await old.bridgeForward.close(); await ownerReplacement; if (this.#disposed) { await this.owner.cleanup(this.#aborted); return; } this.armReconnect(this.#reconnectFactory!); }
 	get windowsLocal() { return this.owner.access?.windowsLocal === true; }
+	// Re-authentication proves the source of replayed evidence, not a grant to send new input.
+	#observationOnly = false;
 	#receipt?: HerdrRequestReceipt;
 	readonly #answeredQuestions = new Set<string>();
 	readonly #questions = new Map<string, { turnId: string; file: string; createdAt: number; expiresAt: number; sent?: "answered" | "refused" | "failed" }>();
@@ -267,7 +282,11 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 				if (this.identity.writerPid && this.#receipt && machine.provider === "herdr" && !("target" in machine)
 					&& machine.taskCheckout?.grant && git?.dirty === false && git.head && git.branch === machine.taskCheckout.branch) {
 					try {
-						const digest = taskRecoveryDigest(this.identity, machine, this.#receipt, git);
+						const launch = readWindowsRecord(this.identity.runtimeDir, "launch.json");
+						if (launch.launcherId !== currentCompletionOwnerId() || !isDeepStrictEqual(launch.launcherProcess, currentRecordedPid())) {
+							throw new Error("Task launcher changed before settlement.");
+						}
+						const digest = taskRecoveryDigest(this.identity, machine, this.#receipt, git, launch);
 						writePrivateAtomicJson(path.join(this.identity.runtimeDir, "task-recovery.json"), { version: 1, digest });
 					} catch { /* Delivery stands. No matching private proof means no release. */ }
 				}
@@ -327,7 +346,10 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	async #operation(operation: string, text?: string, supervisorId?: string, supervisorError?: string): Promise<void> {
 		const requestId = `${++this.#sequence}_${randomBytes(5).toString("hex")}`;
 		const prompt = operation === "prompt", windows = this.windowsLocal;
+		if (windows && (this.#observationOnly || this.owner.snapshot?.connection === "unknown")) throw new Error("Windows Pi recovery is read-only. Verify control of the original Tab; do not redispatch.");
 		if (windows && (this.#disposed || this.#reconnectFailure)) throw new Error("Windows Pi connection unknown; do not redispatch.");
+		// A rejected read-only command is not evidence that the child was stopped.
+		if (operation === "abort") this.#aborted = true;
 		if (windows && prompt && (this.#operations.size || this.#aborted || this.#receipt && this.#receipt.state !== "settled")) {
 			throw new Error("Windows Pi already has an active or unresolved request. Check the existing Tab; do not redispatch.");
 		}
@@ -343,9 +365,9 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 		try {
 			try {
 				const prepared = await Promise.race([this.bridge.prepare(requestId, operation, text, supervisorId, supervisorError, turnId), this.bridge.failure]);
-				if (windows && (this.#disposed || target?.settled || target?.aborted || prepared.nativeSessionId !== this.identity.nativeSessionId)) throw new Error("Unexpected Windows Pi session.");
+				if (windows && (this.#disposed || this.#observationOnly || target?.settled || target?.aborted || prepared.nativeSessionId !== this.identity.nativeSessionId)) throw new Error("Unexpected Windows Pi session.");
 				if (prompt) this.#record(requestId, "submitted");
-				await this.host.prompt(this.connection, this.identity, `/pi-subagents-bridge ${requestId}`, operation === "abort" ? {} : { stopped: () => this.#aborted || this.#disposed });
+				await this.host.prompt(this.connection, this.identity, `/pi-subagents-bridge ${requestId}`, { stopped: () => this.#observationOnly || (operation !== "abort" && (this.#aborted || this.#disposed)) });
 			} catch (error) {
 				if (!prompt || !(this.bridge.failed || windows && error instanceof HerdrTransportError)) throw error;
 				// Recover receipts from the one existing bridge. Never submit another prompt.
@@ -370,7 +392,6 @@ export class HerdrPiSession<C extends PlacementSockets = PlacementSockets> imple
 	prompt(text: string) { return this.#operation("prompt", text); } steer(text: string) { return this.#operation("steer", text); } followUp(text: string) { return this.#operation("follow-up", text); }
 	async abort() {
 		if (this.windowsLocal && (this.#aborted || this.#disposed)) return;
-		this.#aborted = true;
 		await this.#operation("abort");
 	}
 	async dispose() {
@@ -408,14 +429,23 @@ export async function reconnectHerdrPiSession<C extends PlacementSockets>(sessio
 	const result = await boundedHerdrReconnect(session.identity, session.evidenceCursor, async () => {
 		const connection = await connect(launch.machine!); let unsubscribe = () => {}; let bridgeForward: { socketPath: string; close(): Promise<void> } | undefined; let bridge: BridgeChannel | undefined; const generation: { adopted: boolean; lost?: Error } = { adopted: false };
 		try {
-			const panes = await host.panes(connection, session.identity);
+			const subscribe = (paneId: string) => host.subscribe(connection, paneId, (event) => {
+				if (generation.adopted && session.connection === connection) session.owner.observeEvent(event);
+			}, (error) => {
+				if (!generation.adopted) { generation.lost ??= error; return; }
+				if (session.owner.markConnectionUnknown(connection)) void session.reconnect();
+			});
+			// Windows cannot follow moved panes. Subscribe to the original handle before
+			// taking the authoritative snapshot; an event during the gap may be lost.
+			if (session.windowsLocal) unsubscribe = await subscribe(session.identity.paneId);
 			const manifest = await discoverManifest(session.identity.runId, session.identity.runtimeDir); bridgeForward = await connection.forwardRemoteSocket(manifest.socketPath, "bridge-reconnect"); bridge = createBridge(bridgeForward.socketPath, session.identity.runId);
 			if (session.windowsLocal) bridge.authenticate(session.identity.runtimeDir);
 			const ready = await waitForReadyBridgeFrame(bridge, 8_000, "Reconnected bridge handshake timed out.", true);
 			if (session.windowsLocal && (manifest.nativeSessionId !== session.identity.nativeSessionId || ready.cwd !== session.identity.cwd || ready.sessionFile !== session.identity.sessionFile)) throw new Error("Windows Pi reconnect identity changed.");
+			const panes = await host.panes(connection, session.identity);
 			const candidate = { ...panes, bridge: { runId: ready.runId, nativeSessionId: ready.nativeSessionId as string | undefined, packageVersion: ready.packageVersion as string | undefined, protocol: ready.protocol, evidenceCursor: ready.evidenceCursor as number | undefined, evidenceFloor: ready.evidenceFloor as number | undefined } };
 			const check = reconcileHerdrReconnect(session.identity, candidate, session.evidenceCursor, host); if (!check.ok) throw new Error(check.reason);
-			unsubscribe = await host.subscribe(connection, check.paneId, (event) => session.owner.observeEvent(event), (error) => { if (!generation.adopted) { generation.lost ??= error; return; } session.owner.markConnectionUnknown(connection); void session.reconnect(); });
+			if (!session.windowsLocal) unsubscribe = await subscribe(check.paneId);
 			if (generation.lost) throw generation.lost; validated = { connection, unsubscribe, bridgeForward, bridge, candidate: generation }; return candidate;
 		} catch (error) { unsubscribe(); bridge?.close(); await bridgeForward?.close(); await connection.close(); throw error; }
 	}, { attempts: 3, deadlineMs: 15_000, disposed: () => session.placementSnapshot.connection === "closed", host });
@@ -454,7 +484,7 @@ async function startPlacedPiSession<C extends PlacementSockets>(launch: ChildSes
 			if (windowsParent && machine.provider === "herdr" && !("target" in machine)) {
 				writePrivateAtomicJson(path.join(runtimeDir, "launch.json"), {
 					...pane, runId, sourceRunId: launch.runtime.runId, parentSessionId: windowsParent.sessionId,
-					socket: machine.socket, marker: windowsParent.marker,
+					socket: machine.socket, marker: windowsParent.marker, launcherId: currentCompletionOwnerId(), launcherProcess: currentRecordedPid(),
 				});
 			}
 			await owner.subscribe(() => {}, () => void reconnectSession?.reconnect());

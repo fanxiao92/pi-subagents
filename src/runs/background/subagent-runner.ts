@@ -701,7 +701,7 @@ interface SingleStepContext {
 	runFanoutBudget?: RunFanoutBudgetDescriptor;
 	onAttemptStart?: (attempt: { model?: string; thinking?: string; contextLimit?: number }) => void;
 	onChildEvent?: (event: ChildEvent) => void;
-	onHerdrTab?: (tab: NonNullable<AsyncStatus["herdrTab"]>) => void;
+	onHerdrTab?: (tab: NonNullable<AsyncStatus["herdrTab"]>, bridgeRunId?: string) => void;
 	onExternalProcess?: (process: ExternalProcessStatus) => void;
 	prepareExternalActivity?: (cwd: string, signal: AbortSignal) => Promise<void>;
 	onExternalStreamActivity?: () => void;
@@ -2059,7 +2059,7 @@ export async function runSubagent(
 
 	const singleMachine = flatSteps.length === 1 ? flatSteps[0]?.machine : undefined;
 	const statusPayload: RunnerStatusPayload = omitUndefinedProperties({
-		...(singleMachine && "windowsParent" in singleMachine && singleMachine.windowsParent ? { herdrTab: { state: "launching" as const } } : {}),
+		...(singleMachine && "windowsParent" in singleMachine && singleMachine.windowsParent ? { herdrTab: { state: "launching" as const }, herdrParentSessionId: singleMachine.windowsParent.sessionId } : {}),
 		lifecycleArtifactVersion: SUBAGENT_LIFECYCLE_ARTIFACT_VERSION,
 		runId: id,
 		...(config.toolCallId ? { toolCallId: config.toolCallId } : {}),
@@ -4693,8 +4693,9 @@ export async function runSubagent(
 				toolTimeoutMs: seqStep.toolTimeoutMs ?? config.toolTimeoutMs,
 				onAttemptStart: (attempt) => updateStepModel(flatIndex, attempt.model, attempt.thinking, attempt.contextLimit),
 				onChildEvent: (event) => updateStepFromChildEvent(flatIndex, event),
-				onHerdrTab: (tab) => {
+				onHerdrTab: (tab, bridgeRunId) => {
 					statusPayload.herdrTab = tab;
+					setOptionalProperty(statusPayload, "herdrBridgeRunId", bridgeRunId);
 					statusPayload.lastUpdate = Date.now();
 					writeStatusPayload();
 				},

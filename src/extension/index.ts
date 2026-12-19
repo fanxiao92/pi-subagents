@@ -33,6 +33,7 @@ import { cleanupResultIndexes, missionObserverResultCandidateFiles, resultFilePa
 import { ASYNC_RETENTION_DELAY_MS, cleanupAsyncRetention } from "../runs/background/async-retention.ts";
 import { createResultWatcher } from "../runs/background/result-watcher.ts";
 import { createResultDeliveryOwnership } from "../runs/background/result-delivery-ownership.ts";
+import { isTabJob } from "../runs/shared/run-ownership.ts";
 import { createScheduledRunManager } from "../runs/background/scheduled-runs.ts";
 import { registerSlashCommands } from "../slash/slash-commands.ts";
 import { ADMIN_MESSAGE_TYPE } from "../slash/subagents-admin.ts";
@@ -356,6 +357,8 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	const resultDeliveryOwnership = createResultDeliveryOwnership(state);
 	const completionNotifier = registerSubagentNotify(wakingPi, state, {
 		batchConfig: config.completionBatch,
+		asyncDirRoot: DIRS.async,
+		onUnverifiedTab: () => reportSessionWarning(state, "Pending Windows Herdr notice could not be verified. Check the original run and Tab; do not redispatch."),
 		ownership: resultDeliveryOwnership,
 	});
 	// Ended async runs whose result has not reached the notifier yet.
@@ -484,6 +487,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 		10 * 60 * 1000,
 		{
 			notifier: completionNotifier,
+			asyncDirRoot: DIRS.async,
 			ownership: resultDeliveryOwnership,
 			onResultDelivered: (runId) => {
 				owedResultRunIds.delete(runId);
@@ -855,7 +859,7 @@ export default function registerSubagentExtension(pi: ExtensionAPI): void {
 	let visibleControlNotices = new Set<string>();
 	const activeHerdrRuns = () => projectActiveHerdrRuns(state);
 	// The result watcher acknowledges a native delivery before broadcasting its observation.
-	const canFinishRun = (id: string) => !state.asyncJobs.get(id)?.herdrTab || deliveredRunIds.has(id);
+	const canFinishRun = (id: string) => !isTabJob(state.asyncJobs.get(id)) || deliveredRunIds.has(id);
 	const herdrStatusBridge = registerHerdrStatusBridge({
 		events: pi.events,
 		canFinishRun,

@@ -11,8 +11,8 @@ import { publicHerdrTab } from "./herdr-pi-protocol.ts";
 export const ASYNC_STATUS_SNAPSHOT_KIND = "pi-subagents.async-status-snapshot";
 export const ASYNC_STATUS_SNAPSHOT_VERSION = 1;
 
-const DEFAULT_MAX_RUNS = 20;
-const DEFAULT_MAX_CHILDREN_PER_NODE = 8;
+export const DEFAULT_MAX_RUNS = 20;
+export const DEFAULT_MAX_CHILDREN_PER_NODE = 8;
 const DEFAULT_MAX_DEPTH = 3;
 const DEFAULT_MAX_STRING_LENGTH = 160;
 const DEFAULT_MAX_SERIALIZED_BYTES = 32 * 1024;
