@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as net from "node:net";
@@ -207,6 +208,135 @@ describe("Windows Herdr native dispatch", { skip: process.platform !== "win32" }
 			childProcess.execFile = original;
 			syncBuiltinESMExports();
 		}
+	});
+
+	it("recovers a published manual handback exactly once when its original parent exits unread", async t => {
+		insideHerdr();
+		const { HERDR_CONTROL, registerWindowsChildControl } = await import("../../src/extension/windows-herdr-control.ts");
+		const { herdrPiRunDir } = await import("../../src/runs/shared/herdr-pi-protocol.ts");
+		const { placedRunJournalDir } = await import("../../src/runs/shared/placed-run-owner.ts");
+		const { resultPayloadPathForSessionRun, resultPayloadPathForIndexedRun } = await import("../../src/runs/background/result-files.ts");
+		const { createResultWatcher } = await import("../../src/runs/background/result-watcher.ts");
+		const { createResultDeliveryOwnership } = await import("../../src/runs/background/result-delivery-ownership.ts");
+		const { default: registerNotify } = await import("../../src/runs/background/notify.ts");
+		const socket = process.env.HERDR_SOCKET_PATH!, sessionFile = path.join(tempDir, "parent.jsonl");
+		const sessionId = "session-123", nativeSessionId = "child-456", bridgeId = "bridge_manual", runId = "original-task";
+		fs.mkdirSync(path.dirname(socket), { recursive: true });
+		fs.writeFileSync(socket, "1:1234");
+		fs.writeFileSync(sessionFile, JSON.stringify({ type: "session", id: sessionId }));
+		const snapshot = parentSnapshot();
+		for (const entry of [...snapshot.panes, ...snapshot.agents]) entry.agent_session = { ...entry.agent_session, kind: "path", value: sessionFile };
+		const reply = { result: { type: "session_snapshot", snapshot } };
+		let owner!: childProcess.ChildProcess, exited!: Promise<unknown[]>;
+		let machine!: import("../../src/shared/types.ts").HerdrLocalMachineReference, ownerProcess!: { pid: number };
+		await withServer(reply, async () => {
+			owner = childProcess.fork(new URL("../fixtures/herdr-handback-owner.ts", import.meta.url), [sessionId, sessionFile], {
+				env: { ...process.env, PI_SUBAGENTS_TEMP_ROOT: tempDir },
+			});
+			exited = once(owner, "exit");
+			t.after(() => { if (owner.connected) owner.disconnect(); });
+			const [admission] = await Promise.race([once(owner, "message"), exited]);
+			assert.ok(admission?.machine?.windowsParent, String(admission?.machine));
+			({ machine, ownerProcess } = admission);
+		});
+		const parent = machine.windowsParent!, { resultsDir, observedAt } = parent.delivery!;
+		assert.equal(parent.delivery!.pid, owner.pid);
+		assert.equal(path.dirname(resultsDir), tempDir);
+
+		// Retained child after the native runner settled. Only the OS control check is stubbed.
+		const previousDir = process.env.PI_CODING_AGENT_DIR, execFile = childProcess.execFile;
+		t.after(() => {
+			if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousDir;
+			childProcess.execFile = execFile;
+			syncBuiltinESMExports();
+		});
+		const pane = { workspaceId: "w1", tabId: "w1:t2", paneId: "w1:p2", terminalId: "term_child" };
+		Object.assign(process.env, { PI_CODING_AGENT_DIR: tempDir, HERDR_TAB_ID: pane.tabId, HERDR_PANE_ID: pane.paneId });
+		const dir = herdrPiRunDir(tempDir, bridgeId), agentName = `pi-${bridgeId}`, pipe = `pi-subagents-${bridgeId}-${"a".repeat(48)}`;
+		const child = { ...snapshot.panes[0]!, name: agentName, tab_id: pane.tabId, pane_id: pane.paneId, terminal_id: pane.terminalId,
+			agent_session: { ...snapshot.panes[0]!.agent_session, kind: "id", value: nativeSessionId } };
+		snapshot.tabs.push({ workspace_id: pane.workspaceId, tab_id: pane.tabId });
+		snapshot.panes.push(child);
+		snapshot.agents.push(child);
+		const launch = { ...pane, runId: bridgeId, sourceRunId: runId, parentSessionId: sessionId, parent, socket, marker: parent.marker };
+		const identity = { ...pane, runId: bridgeId, runtimeDir: dir, parentSessionId: sessionId, nativeSessionId, agentName, cwd: process.cwd() };
+		fs.mkdirSync(dir, { recursive: true });
+		fs.mkdirSync(placedRunJournalDir(), { recursive: true });
+		fs.writeFileSync(path.join(placedRunJournalDir(), `${bridgeId}.json`), JSON.stringify({ version: 1, sourceRunId: runId, state: "ready", machine, identity }));
+		fs.writeFileSync(path.join(dir, "launch.json"), JSON.stringify(launch));
+		fs.writeFileSync(path.join(dir, "owner.json"), JSON.stringify({ runId: bridgeId, pipe }));
+		fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ runId: bridgeId, pid: process.pid, nativeSessionId, socketPath: `\\\\.\\pipe\\${pipe}` }));
+		fs.writeFileSync(path.join(dir, "receipt.json"), JSON.stringify({ parentSessionId: sessionId, nativeSessionId, runId, requestId: "first", state: "settled", acceptanceObserved: true }));
+		const checks: unknown[] = [];
+		Object.assign(childProcess, { execFile(file: string, _args: string[], options: { env: NodeJS.ProcessEnv }, done: (err: null) => void) {
+			assert.equal(path.basename(file), "powershell.exe");
+			checks.push(JSON.parse(options.env.PI_HERDR_CHECK!));
+			done(null);
+		} });
+		syncBuiltinESMExports();
+		const events = createEventBus(), finalAssistant = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "latest answer" }] } as const;
+		const control = registerWindowsChildControl({ events, on: () => () => {} } as never, {
+			dir, bridgeId, sessionId: nativeSessionId, launch, currentSession: () => nativeSessionId, sessionFile: () => undefined,
+			latestMessage: () => finalAssistant, finalGit: () => undefined, busy: () => undefined, revoke() {}, active: () => undefined,
+			async release() { assert.fail("the original runner has finished"); },
+		});
+		t.after(control.dispose);
+		control.prompt("first", "worker");
+		control.take("earlier");
+		const superseded = control.latest!;
+		control.message({ role: "user", content: "earlier", timestamp: Date.now() });
+		control.take("more");
+		control.message({ role: "user", content: "more", timestamp: Date.now() });
+		control.settle({ idle: true, pending: false, aborted: false, finalAssistant: finalAssistant as never });
+		const id = control.latest!;
+		assert.match(id, /^manual_[a-f0-9]{24}$/u);
+		assert.notEqual(id, superseded);
+		await withServer(reply, async () => {
+			let answer: Promise<unknown> | undefined;
+			events.emit(HERDR_CONTROL, { action: "handback", sessionId: nativeSessionId, pid: process.pid,
+				completionOwnerProcess: { pid: process.pid }, respond(value: Promise<unknown>) { answer = value; } });
+			assert.ok(answer);
+			assert.deepEqual(await answer, { ok: true, state: "automatic", runId, requestId: id });
+		});
+		assert.equal(resultPayloadPathForIndexedRun(resultsDir, superseded), undefined);
+		assert.partialDeepStrictEqual(checks, [{ control: true, parentPid: owner.pid, observedAt }]);
+		const file = resultPayloadPathForSessionRun(resultsDir, sessionFile, id);
+		assert.ok(file);
+		assert.equal(resultPayloadPathForIndexedRun(resultsDir, id), file);
+		const payload = JSON.parse(fs.readFileSync(file, "utf8"));
+		assert.partialDeepStrictEqual(payload, { id, runId: id, sessionId: sessionFile, completionOwnerId: parent.delivery!.completionOwnerId,
+			results: [{ runId, output: "latest answer", nativeMachine: { receipt: { parentSessionId: sessionId, nativeSessionId, runId, requestId: id } } }] });
+
+		const sent: unknown[] = [];
+		const readAs = async (completionOwnerId: string) => {
+			const state = { baseCwd: tempDir, currentSessionId: sessionFile, supervisorOwnerSessionId: sessionId, completionOwnerId,
+				asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null, cleanupTimers: new Map(), lastUiContext: null,
+				poller: null, completionSeen: new Map(), watcher: null, watcherRestartTimer: null, resultFileCoalescer: { schedule: () => false, clear() {} } };
+			const pi = { events: createEventBus(), isHeld: () => false, sendMessage(message: unknown) { sent.push(message); return false; } };
+			const ownership = createResultDeliveryOwnership(state);
+			const notifier = registerNotify(pi, state, { ownership, batchConfig: { enabled: false } });
+			notifier.bindSession({ getSessionId: () => sessionId });
+			const watcher = createResultWatcher(pi, state, resultsDir, 60_000, { ownership, notifier, coalesceDelayMs: 0, deliverIntercomResults: false });
+			try {
+				await watcher.deliverPendingResults();
+				await watcher.deliverPendingResults();
+			} finally {
+				watcher.stopResultWatcher();
+				notifier.dispose();
+			}
+		};
+		await readAs("competitor");
+		assert.equal(sent.length, 0, "a live parent remains the only owner");
+		assert.equal(resultPayloadPathForSessionRun(resultsDir, sessionFile, id), file);
+		owner.send("exit");
+		assert.deepEqual(await exited, [0, null]);
+		await readAs("reopened");
+		t.diagnostic(`owner proof present=${!!payload.completionOwnerProcess}, deliveries=${sent.length}, retained=${fs.existsSync(file)}`);
+		assert.equal(sent.length, 1, "the reopened parent must receive the unread handback once");
+		assert.deepEqual(payload.completionOwnerProcess, ownerProcess);
+		assert.partialDeepStrictEqual(sent[0], { details: { runs: [{ runId: id, nativeMachine: { receipt: { runId, requestId: id } } }] } });
+		assert.equal(resultPayloadPathForSessionRun(resultsDir, sessionFile, id), undefined);
+		assert.equal(resultPayloadPathForIndexedRun(resultsDir, id), undefined);
 	});
 
 	it("refuses colliding Windows checkout keys before either parallel task reaches placement", async () => {

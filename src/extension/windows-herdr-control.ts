@@ -172,6 +172,9 @@ export function registerWindowsChildControl(pi: ExtensionAPI, binding: ChildBind
 			writePrivateAtomicJson(path.join(dir, "receipt.json"), latest);
 			writeAsyncResultFile(resultFilePath(parent.resultsDir, requestId), {
 				id: requestId, runId: requestId, sessionId: parent.sessionFile ?? parent.sessionId, completionOwnerId: parent.completionOwnerId,
+				// Windows RecordedPid is the original Pi's PID, just verified against its admission time.
+				// The retained child publishing this result is not its completion owner.
+				completionOwnerProcess: { pid: parent.pid },
 				mode: "single", agent, state: "complete", success: true, exitCode: 0, timestamp: Date.now(), sessionFile: binding.sessionFile(),
 				summary: `Herdr ${runId} / ${requestId}\n${output}`, results: [{ runId, agent, output, outputState: "present", success: true, nativeMachine }],
 			});

@@ -414,6 +414,56 @@ describe("result watcher", () => {
 		}
 	});
 
+	it("requires each reopened manual handback to prove its own former manager exited", async t => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-reopened-handback-"));
+		const state = createState(), sessionId = "reopen-file", parent = "original-pi", runId = "original-task";
+		state.currentSessionId = sessionId;
+		state.supervisorOwnerSessionId = parent;
+		const sent: string[] = [];
+		const watcher = createResultWatcher({ events: { on: () => () => {}, emit() {} } }, state, resultsDir, 60_000, {
+			deliverIntercomResults: false, ownership: createResultDeliveryOwnership(state),
+			notifier: { async deliver(result) { sent.push(result.id!); return true; } },
+		});
+		t.after(() => { watcher.stopResultWatcher(); fs.rmSync(resultsDir, { recursive: true, force: true }); });
+		const exited = spawnSync(process.execPath, ["--version"]);
+		assert.equal(exited.status, 0);
+		const proof = { pid: exited.pid };
+		const publish = (digit: string, fields: Record<string, unknown>) => {
+			const id = `manual_${digit.repeat(24)}`;
+			const receipt = { parentSessionId: parent, nativeSessionId: "child", runId, requestId: id, state: "settled", acceptanceObserved: true };
+			writeAsyncResultFile(path.join(resultsDir, `${id}.json`), { id, runId: id, sessionId, completionOwnerId: "old-handback-owner",
+				mode: "single", state: "complete", success: true, summary: `answer ${digit}`, ...fields,
+				results: [{ runId, agent: "worker", success: true, output: `answer ${digit}`, nativeMachine: { provider: "herdr", machineId: "local", receipt } }] });
+			return id;
+		};
+		const valid = publish("a", { completionOwnerProcess: proof });
+		state.supervisorOwnerSessionId = "different-pi";
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [], "even a matching file is not the original Pi");
+		state.supervisorOwnerSessionId = parent;
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [valid]);
+		// A normal job from the same manager can warm the exit cache independently of handback.
+		writeAsyncResultFile(path.join(resultsDir, `${runId}.json`), { id: runId, sessionId, completionOwnerId: "old-handback-owner",
+			completionOwnerProcess: proof, success: true, summary: "original job" });
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [valid, runId]);
+		recordSessionReplacement(sessionId, "inherited-handback-file");
+		const retained = [
+			publish("b", { pid: exited.pid }),
+			publish("c", { completionOwnerProcess: { pid: process.pid } }),
+			publish("d", { completionOwnerProcess: { pid: 0 } }),
+			publish("e", { completionOwnerProcess: proof, sessionId: "unrelated-file" }),
+			publish("f", { completionOwnerProcess: proof, sessionId: "inherited-handback-file" }),
+			publish("0", { completionOwnerId: "owning-session" }),
+			publish("1", { completionOwnerId: "", completionOwnerProcess: proof }),
+		];
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [valid, runId], "no borrowed proof, live owner, invalid PID, unbound manager or other session");
+		assert.equal(watcher.hasPendingResults(), false);
+		for (const id of retained) assert.ok(fs.existsSync(path.join(resultsDir, `${id}.json`)), id);
+	});
+
 	it("delivers a result once when the Pi process that launched it has exited, and keeps one from a live Pi", async () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-dead-owner-"));
 		try {
