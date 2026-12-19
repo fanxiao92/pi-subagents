@@ -10,7 +10,7 @@ import { deliverInterruptRequest, queueRevivalBrief, requestAsyncSteer, type Ste
 import { resolveAsyncResumeTarget } from "../background/async-resume.ts";
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
 import { actionResultFromSteeringStatus, claimSteeringRecovery, createSteeringStatus, recordSteeringRequest, remainingSteeringRecoveryLimits, steeringReceipt, updateSteeringTarget, waitForSteeringAction } from "../background/steering.ts";
-import { ownsRun } from "../shared/run-ownership.ts";
+import { ownsRun, tabControlDenied } from "../shared/run-ownership.ts";
 
 function steerTargetsAccepted(result: Pick<SteerActionResult, "targets"> | undefined): boolean {
 	const targets = result?.targets ?? [];
@@ -57,7 +57,7 @@ export async function steerAsyncRun(input: {
 	}
 	const asyncDir = input.location.asyncDir;
 	const snapshot = input.findPendingAsks ? readStatus(asyncDir) : null;
-	if (snapshot?.mode === "single"
+	if (snapshot?.mode === "single" && !tabControlDenied(snapshot, input.runId, input.state)
 		&& (!input.state.currentSessionId || ownsRun(input.state.currentSessionId, snapshot.sessionId))
 		&& (snapshot.state === "running" || snapshot.state === "queued")
 		&& snapshot.steps?.length === 1 && (input.index === undefined || input.index === 0)
@@ -75,7 +75,7 @@ export async function steerAsyncRun(input: {
 	// The read-only snapshot precedes even stale-run reconciliation. An ask arriving
 	// later does not make a runner acknowledgement proof of consumption or unblocking.
 	const status = reconcileAsyncRun(asyncDir, { kill: input.kill }).status;
-	if (input.state.currentSessionId && !ownsRun(input.state.currentSessionId, status?.sessionId)) {
+	if (tabControlDenied(status, input.runId, input.state) || (input.state.currentSessionId && !ownsRun(input.state.currentSessionId, status?.sessionId))) {
 		return {
 			content: [{ type: "text", text: `Async run '${input.runId}' was not found in the active session.` }],
 			isError: true,
@@ -100,7 +100,7 @@ export async function steerAsyncRun(input: {
 			// requiring a session file, as at subagent-executor's resume), and otherwise say why not.
 			let resumeHint = `Continue it with subagent_resume, or read its saved result.`;
 			try {
-				resolveAsyncResumeTarget({ dir: asyncDir, index: input.index }, { kill: input.kill }, { requireSessionFile: false, sessionId: input.state.currentSessionId ?? undefined });
+				resolveAsyncResumeTarget({ dir: asyncDir, index: input.index }, { kill: input.kill }, { requireSessionFile: false, sessionId: input.state.currentSessionId ?? undefined, tabController: input.state });
 			} catch (error) {
 				resumeHint = `subagent_resume is not available either: ${error instanceof Error ? error.message : String(error)}`;
 			}
@@ -205,7 +205,8 @@ export async function steerAsyncRun(input: {
 	};
 	if (finalResult && steerTargetsAccepted(finalResult)) return acceptedReply(finalResult);
 	const running = (finalStatus?.steps ?? status.steps ?? []).filter((step) => step.status === "running");
-	const recoveryAllowed = (input.mode ?? "steer") === "steer" && status.mode === "single" && status.isNested !== true && running.length === 1 && Boolean(finalStatus?.steering) && (input.index === undefined || input.index === 0);
+	// No automatic interrupt/revival on a Tab whose input may already have reached Pi.
+	const recoveryAllowed = !status.herdrTab && (input.mode ?? "steer") === "steer" && status.mode === "single" && status.isNested !== true && running.length === 1 && Boolean(finalStatus?.steering) && (input.index === undefined || input.index === 0);
 	if (recoveryAllowed && finalResult?.state !== "scheduled" && !steerTargetsRejected(finalResult) && input.recover) {
 		const appendSteeringNotice = (state: "failed" | "recovered", message: string): void => {
 			try {

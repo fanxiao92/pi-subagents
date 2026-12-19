@@ -121,7 +121,8 @@ test("Windows: ignore stale and premature delivery; require this request's accep
 function parentChannel(t: TestContext, dir: string) {
 	const notices: string[] = [];
 	const channel = createNativeSupervisorChannel({ sendMessage: ({ content }: { content: string }) => notices.push(content) } as never,
-		{ supervisorOwnerSessionId: "parent", foregroundControls: new Map(), asyncJobs: new Map() } as never,
+		{ supervisorOwnerSessionId: "parent", currentSessionId: "parent.jsonl", asyncJobs: new Map(),
+			foregroundControls: new Map([[runtime.runId, { runId: runtime.runId, sessionId: "parent.jsonl" }]]) } as never,
 		{ getChannelDirs: () => ({ dirs: [dir] }) });
 	t.after(() => channel.dispose());
 	return { action: channel.runParentAction, notices };
@@ -207,6 +208,28 @@ test("Windows: only a live, matching native reply reaches the waiting child, onc
 	assert.equal(prompts.length, 1);
 });
 
+test("Windows: a reply arriving after read-only recovery cannot continue a waiting child", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const ready = Promise.withResolvers<void>();
+	const { session, receipt, deliveries, prompts } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		ready.resolve();
+	});
+	const { action } = parentChannel(t, session.supervisorDir!);
+	const attempt = assert.rejects(session.prompt("task"), /unknown/iu);
+	await ready.promise;
+	session.armReconnect(async () => {});
+	await session.reconnect();
+	await action({ action: "reply", replyTo: question.requestId, message: "late answer" });
+	t.mock.timers.tick(150);
+	assert.equal(deliveries.length, 0);
+	assert.equal(prompts.length, 1);
+	assert.equal(receipt().state, "waiting");
+	await session.dispose();
+	await attempt;
+});
+
 test("Windows: an acknowledged answer cannot turn pre-decision output into a delivery", async t => {
 	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
 	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
@@ -282,6 +305,24 @@ test("Windows: a second prompt cannot supersede the accepted request while a dec
 	assert.deepEqual(receipt(), first);
 	send("settled", { idle: true, pending: false, aborted: true });
 	await assert.rejects(attempt, /aborted/u);
+});
+
+test("Windows: a denied read-only abort cannot invalidate the original accepted turn", async t => {
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, prompts, receipt } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		ready.resolve(send);
+	});
+	const attempt = session.prompt("task");
+	const send = await ready.promise;
+	session.armReconnect(async () => {});
+	await session.reconnect();
+	await assert.rejects(session.abort(), /read-only/u);
+	send("event", { event: { type: "message_end", message: assistant } });
+	send("settled", { idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	await attempt;
+	assert.equal(receipt().state, "settled");
+	assert.equal(prompts.length, 1);
 });
 
 test("Windows: a late stop cannot target the retained Pi after the delegated turn", async t => {

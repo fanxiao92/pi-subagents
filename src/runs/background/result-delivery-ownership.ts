@@ -1,6 +1,8 @@
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { tryLease } from "../../shared/file-lease.ts";
 import { getAgentDir, readStatus } from "../../shared/utils.ts";
+import { recordedPlacedRunPanes } from "../shared/placed-run-panes.ts";
 import { herdrPiRunDir } from "../shared/herdr-pi-protocol.ts";
 import { readWindowsRecord } from "../shared/windows-herdr.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
@@ -38,35 +40,56 @@ export function checkTabDelivery(result: CompletionNotification, fileRunId: stri
 	const receipt = result.results?.[0]?.nativeMachine?.receipt;
 	const tracked = state.asyncJobs.get(fileRunId)?.herdrTab;
 	if (!asyncDirRoot) return receipt ? "verified" : "ordinary";
-	if (!receipt && !tracked && !result.asyncDir) return "ordinary";
 	try {
+		// A cold start has no in-memory job and a partial payload may omit both its path and receipt.
 		const status = readStatus(path.join(asyncDirRoot, fileRunId));
-		if (!status?.herdrTab && !receipt && !tracked) return "ordinary";
+		if (!status?.herdrTab && !status?.herdrParentSessionId && !status?.herdrBridgeRunId && !receipt && !tracked) return "ordinary";
 		if (!status?.herdrTab || status.runId !== fileRunId || (result.id ?? result.runId) !== fileRunId
 			|| !status.herdrParentSessionId || status.herdrParentSessionId !== state.supervisorOwnerSessionId
 			|| status.sessionId !== state.currentSessionId || result.sessionId !== status.sessionId
-			|| status.completionOwnerId !== result.completionOwnerId) return "unknown";
+			|| status.completionOwnerId !== result.completionOwnerId || !isDeepStrictEqual(status.completionOwnerProcess, result.completionOwnerProcess)) return "unknown";
 		// An unconfirmed launch can report failure, never success or a fabricated request.
-		if (!receipt) return !result.success && !status.herdrBridgeRunId ? "verified" : "unknown";
+		if (!receipt) return result.success === false && !status.herdrBridgeRunId ? "verified" : "unknown";
 		return result.results?.length === 1 && matchesRecordedRequest(status, receipt) ? "verified" : "unknown";
 	} catch { return "unknown"; }
 }
 
 function matchesRecordedRequest(status: AsyncStatus, receipt: HerdrRequestReceipt): boolean {
 	if (!status.herdrBridgeRunId || status.runId !== receipt.runId || status.herdrParentSessionId !== receipt.parentSessionId) return false;
-	const dir = herdrPiRunDir(getAgentDir(), status.herdrBridgeRunId);
-	const launch = readWindowsRecord(dir, "launch.json"), manifest = readWindowsRecord(dir, "manifest.json");
-	return launch.runId === status.herdrBridgeRunId && manifest.runId === launch.runId
-		&& launch.sourceRunId === receipt.runId && launch.parentSessionId === receipt.parentSessionId
-		&& manifest.nativeSessionId === receipt.nativeSessionId && isDeepStrictEqual(readWindowsRecord(dir, "receipt.json"), receipt);
+	return !!verifiedLaunch(status.herdrBridgeRunId, receipt);
 }
 
-export function canReplayTabNotice(root: string, sessionId: string | null, receipt: HerdrRequestReceipt): boolean {
-	if (!sessionId || !/^[a-zA-Z0-9_-]+$/u.test(receipt.runId)) return false;
+function verifiedLaunch(bridgeId: string, receipt: HerdrRequestReceipt) {
+	const dir = herdrPiRunDir(getAgentDir(), bridgeId);
+	const launch = readWindowsRecord(dir, "launch.json"), manifest = readWindowsRecord(dir, "manifest.json");
+	return launch.runId === bridgeId && manifest.runId === launch.runId
+		&& launch.sourceRunId === receipt.runId && launch.parentSessionId === receipt.parentSessionId
+		&& manifest.nativeSessionId === receipt.nativeSessionId && isDeepStrictEqual(readWindowsRecord(dir, "receipt.json"), receipt) ? launch : undefined;
+}
+
+/** Multiple managers can have the same branch loaded. Serialize the wake, not ownership of the pane. */
+export function claimTabNotice(root: string, state: ResultDeliveryState, receipt: HerdrRequestReceipt, foreground: boolean): (() => void) | undefined {
+	if (!state.currentSessionId || !state.completionOwnerId || !/^[a-zA-Z0-9_-]+$/u.test(receipt.runId)) return;
 	try {
+		const claim = (bridgeId: string, owner: unknown, launcher: unknown) => {
+			if (typeof owner !== "string" || !owner || (owner !== state.completionOwnerId && (!isRecordedPid(launcher) || checkRecordedPidLiveness(launcher) !== "dead"))) return;
+			return tryLease(path.join(herdrPiRunDir(getAgentDir(), bridgeId), "notice.lock"));
+		};
+		if (foreground) {
+			// A detached foreground question retains its original journal, not an async status.json.
+			const records = recordedPlacedRunPanes({ sourceRunId: receipt.runId });
+			const record = records.length === 1 ? records[0] : undefined;
+			if (!record || record.machine.provider !== "herdr" || !("windowsParent" in record.machine)) return;
+			const parent = record.machine.windowsParent;
+			if (!parent || parent.sessionId !== receipt.parentSessionId || (parent.sessionFile ?? parent.sessionId) !== state.currentSessionId
+				|| record.identity.parentSessionId !== parent.sessionId || record.identity.nativeSessionId !== receipt.nativeSessionId) return;
+			const launch = verifiedLaunch(record.identity.runId, receipt);
+			return claim(record.identity.runId, launch?.launcherId, launch?.launcherProcess);
+		}
 		const status = readStatus(path.join(root, receipt.runId));
-		return status?.sessionId === sessionId && matchesRecordedRequest(status, receipt);
-	} catch { return false; }
+		if (!status?.herdrTab || !status.herdrBridgeRunId || status.sessionId !== state.currentSessionId || !matchesRecordedRequest(status, receipt)) return;
+		return claim(status.herdrBridgeRunId, status.completionOwnerId, status.completionOwnerProcess);
+	} catch { return; }
 }
 
 // A dead process cannot come back, so only that verdict is kept.

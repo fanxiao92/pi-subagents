@@ -8,7 +8,7 @@ import { readStatus } from "../../shared/utils.ts";
 import { updateActiveRunIndex } from "../background/active-run-index.ts";
 import { reconcileAsyncRun } from "../background/stale-run-reconciler.ts";
 import { resultFilePath } from "../background/result-files.ts";
-import { ownsRun } from "../shared/run-ownership.ts";
+import { ownsRun, tabControlDenied } from "../shared/run-ownership.ts";
 import { closePlacedRunPanes, openPlacedRunPanes } from "../shared/placed-run-panes.ts";
 
 export function dismissRecoveredWorkflow(
@@ -109,7 +109,7 @@ export async function dismissPlacedRunPane(state: SubagentState, runId: string, 
 	try { open = openPlacedRunPanes({ sourceRunId: runId }).length; } catch (error) { return dismissError(`Cannot dismiss run '${runId}': ${error instanceof Error ? error.message : String(error)}`); }
 	if (open === 0) return undefined;
 	const status = asyncDir ? readStatus(asyncDir) : undefined;
-	if (status && !ownsRun(state.currentSessionId, status.sessionId)) return dismissError(`Run '${runId}' belongs to another session; only that session can close its pane.`);
+	if (status && (tabControlDenied(status, runId, state) || !ownsRun(state.currentSessionId, status.sessionId))) return dismissError(`Run '${runId}' belongs to another session; only that session can close its pane.`);
 	const running = options.running === true ? "running" : status && (status.state === "running" || status.state === "queued") ? status.state : undefined;
 	if (running) return dismissError(`Run '${runId}' is still ${running}; its pane closes when you stop it, or dismiss it once it finishes.`);
 	let result: { closed: number; failures: string[] };

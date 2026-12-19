@@ -22,7 +22,7 @@ import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
 import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import { capSummaryOutputs } from "../shared/single-output.ts";
 import { formatParallelHandoffLines, parseKeptBranchLines, readKeptBranches, type KeptBranch } from "../shared/kept-branch-text.ts";
-import { canReplayTabNotice, matchesTabReceipt, type ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
+import { claimTabNotice, matchesTabReceipt, type ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
 import { describeWorkflowResume } from "../../workflows/workflow-resume-claim.ts";
 import { isReusableWorkflowStopCause } from "../../workflows/workflow-stop-cause.ts";
 import { isStaleExtensionContextError } from "../../shared/extension-context.ts";
@@ -903,6 +903,21 @@ export default function registerSubagentNotify(
 	let unstartedWakes: string[] = [];
 	// The active branch is the durable dedupe source after a cold restart, beyond the process TTL.
 	let tabNotices = new Set<string>();
+	const tabClaims = new Map<string, () => void>();
+	const claimTab = (run: NotifyRunDetails) => {
+		const receipt = run.nativeMachine?.receipt;
+		if (!receipt || !options.asyncDirRoot || tabClaims.has(receipt.runId)) return true;
+		const release = claimTabNotice(options.asyncDirRoot, state, receipt, run.source === "foreground");
+		if (!release) { options.onUnverifiedTab?.(); return false; }
+		tabClaims.set(receipt.runId, release);
+		return true;
+	};
+	const releaseTabs = () => {
+		for (const release of tabClaims.values()) {
+			try { release(); } catch { options.onUnverifiedTab?.(); }
+		}
+		tabClaims.clear();
+	};
 	const rememberTab = (run: NotifyRunDetails) => {
 		const receipt = run?.nativeMachine?.receipt;
 		if (receipt && receipt.parentSessionId === boundSessionId && receipt.runId === run.runId) tabNotices.add(receipt.runId);
@@ -932,9 +947,13 @@ export default function registerSubagentNotify(
 		const rejected: PendingCompletion[] = [];
 		for (const item of items) {
 			const receipt = item.details.nativeMachine?.receipt;
-			const owned = item.details.source === "foreground"
-				? item.sessionId === state.currentSessionId
-				: ownsResult(item.sessionId, item.completionOwnerId) && (!receipt || receipt.parentSessionId === boundSessionId);
+			const owned = (item.details.source === "foreground" ? item.sessionId === state.currentSessionId : ownsResult(item.sessionId, item.completionOwnerId))
+				&& (!receipt || (receipt.parentSessionId === boundSessionId && claimTab(item.details)));
+			// The deferred session replay can win while this result is waiting in a batch.
+			if (owned && receipt && tabNotices.has(receipt.runId)) {
+				settle([item], true, "deduped_pending");
+				continue;
+			}
 			if (!owned) traceNotification(item.details.source === "foreground" ? "emit_foreground_session_mismatch" : "emit_not_owned", item.trace);
 			(owned ? accepted : rejected).push(item);
 		}
@@ -1050,9 +1069,7 @@ export default function registerSubagentNotify(
 				const receipt = run?.nativeMachine?.receipt;
 				if (!receipt) return false;
 				if (receipt.parentSessionId !== sessionId || receipt.runId !== run.runId || tabNotices.has(receipt.runId)) return true;
-				if (!options.asyncDirRoot || canReplayTabNotice(options.asyncDirRoot, state.currentSessionId, receipt)) return false;
-				options.onUnverifiedTab?.();
-				return true;
+				return !claimTab(run);
 			})) continue;
 			const tracked = !pi.isHeld();
 			if (tracked) {
@@ -1170,6 +1187,7 @@ export default function registerSubagentNotify(
 		bindSession(sessionManager) {
 			if (disposed) return;
 			const sessionId = sessionManager.getSessionId(); // UUID, not state.currentSessionId's possible file path.
+			if (bound && sessionId !== boundSessionId) releaseTabs();
 			const retained = queuedWakes.get(sessionManager);
 			const wakes = retained?.sessionId === sessionId ? retained.wakes : [];
 			const unanswered = retained?.sessionId === sessionId && retained.unansweredCompletions instanceof Map
@@ -1229,6 +1247,7 @@ export default function registerSubagentNotify(
 		dispose() {
 			if (disposed) return;
 			disposed = true;
+			releaseTabs();
 			updateSettleSubscription();
 			for (const batcher of batchers.values()) settle(batcher.dispose(), false, "dispose_pending");
 			batchers.clear();

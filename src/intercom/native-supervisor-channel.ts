@@ -10,7 +10,7 @@ import { ASYNC_DIR, INTERCOM_DETACH_REQUEST_EVENT, POLL_INTERVAL_MS, TEMP_ROOT_D
 import { readStatus } from "../shared/utils.ts";
 import { toolCall } from "../shared/tool-call.ts";
 import { inheritedSessionIds } from "../shared/session-succession.ts";
-import { ownsRunStartedBeforeReplacement } from "../runs/shared/run-ownership.ts";
+import { ownsRunStartedBeforeReplacement, tabControlDenied } from "../runs/shared/run-ownership.ts";
 import { writeAtomicJson, writePrivateAtomicJson } from "../shared/atomic-json.ts";
 import { shouldUseNativeFsWatch } from "../shared/watch-strategy.ts";
 import { MODEL_ONLY_TOOL } from "../shared/extension-context.ts";
@@ -443,11 +443,20 @@ function cleanupStaleEmptySupervisorChannels(nowMs = Date.now(), platform: NodeJ
 	return removed;
 }
 
-function requestMatchesOwner(request: SupervisorRequest, state: Pick<SubagentState, "supervisorOwnerSessionId" | "currentSessionId">): boolean {
+function requestMatchesOwner(request: SupervisorRequest, state: SubagentState): boolean {
 	const currentSessionId = state.supervisorOwnerSessionId;
+	if (request.turnId) {
+		// The same UUID can be open in two processes. Only the one holding the live
+		// foreground control or recorded by the async launcher may answer a Tab.
+		if (!currentSessionId || request.orchestratorSessionId !== currentSessionId || !state.currentSessionId) return false;
+		if (state.foregroundControls.get(request.runId)?.sessionId === state.currentSessionId) return true;
+		if (!request.runId || request.runId.startsWith(".") || path.basename(request.runId) !== request.runId) return false;
+		try {
+			const status = readStatus(path.join(ASYNC_DIR, request.runId));
+			return !!status?.herdrTab && !tabControlDenied(status, request.runId, state);
+		} catch { return false; }
+	}
 	if (currentSessionId && request.orchestratorSessionId === currentSessionId) return true;
-	// A live Windows Tab belongs to its original parent, not a successor that inherited the run history.
-	if (request.turnId) return false;
 	// orchestratorSessionId is Pi's runtime session id, while inherited sessions are known by session file,
 	// so an inherited run's ask is matched through the run's recorded owner. This runs inside the poll's
 	// timers and watchers, where a throw exits Pi, so an unreadable status counts as not owned.

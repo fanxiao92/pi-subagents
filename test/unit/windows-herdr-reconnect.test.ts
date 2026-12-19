@@ -33,8 +33,10 @@ function connection(t: TestContext, replace: boolean) {
 		},
 		async forwardRemoteSocket() { return { socketPath: "fixture", async close() {} }; }, async close() {},
 	}) as unknown as HerdrForwardedConnection;
+	const peers: Array<(frame: HerdrPiFrame) => void> = [];
 	const bridge = () => ({
-		failure: new Promise<never>(() => {}), authenticate() {}, close() {}, adopt() { return []; },
+		failure: new Promise<never>(() => {}), authenticate() {}, close() {},
+		adopt(listener: (frame: HerdrPiFrame) => void) { peers.push(listener); return []; },
 		async prepare() { return { nativeSessionId: "child" }; },
 		listeners: { add(fn: (frame: HerdrPiFrame) => void) { fn({ type: "ready", configured: true, cwd: "fixture", runId: "bridge_run", nativeSessionId: "child", protocol: 1, packageVersion: pkg.version, evidenceCursor: 3, evidenceFloor: 1 }); }, delete() {} },
 	}) as unknown as BridgeChannel;
@@ -46,7 +48,7 @@ function connection(t: TestContext, replace: boolean) {
 	const restore = () => reconnectHerdrPiSession(session, { machine } as ChildSessionLaunch, { connect, createBridge: bridge,
 		discoverManifest: async () => ({ socketPath: "fixture", nativeSessionId: "child", protocol: 1, packageVersion: pkg.version }) });
 	session.armReconnect(restore);
-	return { restore, session, subscriptions, inputs };
+	return { restore, session, subscriptions, inputs, peers };
 }
 
 test("Windows rechecks the child after subscribing: same Pane and terminal but a different Pi may not be adopted", { skip: process.platform !== "win32" }, async t => {
@@ -67,6 +69,20 @@ test("a stale subscription or another terminal's idle hint cannot replace the la
 	subscriptions[1]!.notify({ data: { ...data, terminal_id: "term_cd" } });
 	assert.deepEqual(session.placementSnapshot, current);
 	assert.equal(subscriptions.length, 2);
+});
+
+test("retired Bridge callbacks cannot advance the evidence cursor past a new connection", { skip: process.platform !== "win32" }, async t => {
+	const { restore, session, peers } = connection(t, false);
+	await restore();
+	await restore();
+	const frame = { type: "event", protocol: 1, runId: "bridge_run", nativeSessionId: "child" } as const;
+	assert.equal(session.evidenceCursor, 3);
+	peers[0]!({ ...frame, cursor: 30 });
+	peers[1]!({ ...frame, cursor: 40 });
+	assert.equal(session.evidenceCursor, 3);
+	peers[2]!({ ...frame, cursor: 4 });
+	peers[2]!({ ...frame, cursor: 3 });
+	assert.equal(session.evidenceCursor, 4);
 });
 
 test("recovering a Windows transport restores observations, not authority to write to its Pane", { skip: process.platform !== "win32" }, async t => {

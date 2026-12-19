@@ -34,7 +34,8 @@ import { readProcessTerminal } from "./process-terminal.ts";
 import { withCachedUiContext } from "../../shared/extension-context.ts";
 import { OWNING_SESSION_COMPLETION_OWNER } from "../../shared/completion-owner.ts";
 import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
-import { ownerSessionIds } from "../shared/run-ownership.ts";
+import { matchesTabParent, ownerSessionIds } from "../shared/run-ownership.ts";
+import { reportSessionWarning } from "../../shared/session-warnings.ts";
 
 interface AsyncJobTrackerOptions {
 	completionRetentionMs?: number;
@@ -458,6 +459,11 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		options.onJobCleanup?.(asyncId);
 	};
 
+	const matchesTrackedTab = (job: AsyncJobState, status: ReturnType<typeof readStatus>) => {
+		if (status?.herdrTab && matchesTabParent(status, job.asyncId, state.currentSessionId, state.supervisorOwnerSessionId ?? null)) return true;
+		reportSessionWarning(state, `Cannot verify Windows Herdr run ${job.asyncId}. Keeping its last known state; check the original Tab and do not redispatch.`);
+		return false;
+	};
 	const refreshJob = (job: AsyncJobState): boolean => {
 		if (unverifiedRuns.has(job.asyncId)) {
 			let stored: ReturnType<typeof readStatus> = null;
@@ -470,7 +476,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				console.error(`[pi-subagents] Dropping restored async run '${job.asyncId}' at '${path.join(job.asyncDir, "status.json")}': ${error instanceof Error ? error.message : String(error)}.`);
 			}
 			const owners = state.currentSessionId ? ownerSessionIds(state.currentSessionId) : undefined;
-			if (!stored || !summary || (owners && !owners.has(stored.sessionId))) {
+			if (!stored || !summary || (owners && !owners.has(stored.sessionId)) || !matchesTabParent(stored, job.asyncId, state.currentSessionId, state.supervisorOwnerSessionId ?? null)) {
 				forgetJob(job.asyncId);
 				return true;
 			}
@@ -489,6 +495,12 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 			Object.assign(job, restored, { status: job.status, controlEventCursor: job.controlEventCursor ?? restored.controlEventCursor });
 			rememberFleetJob(state, job);
 			unverifiedRuns.delete(job.asyncId);
+		}
+		// Never reconcile or read control events from a replaced Tab run directory.
+		if (job.herdrTab) {
+			let stored = null;
+			try { stored = readStatus(job.asyncDir); } catch { /* Unreadable ownership is not a terminal result. */ }
+			if (!matchesTrackedTab(job, stored)) return false;
 		}
 		const widgetExpanded = withLastUiContext((ctx) => ctx.ui.getToolsExpanded?.() ?? false) ?? false;
 		const widgetStateBefore = widgetRenderKey(job, widgetExpanded);
@@ -535,6 +547,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 				},
 			});
 			const status = reconciliation.status ?? readStatus(job.asyncDir);
+			if ((job.herdrTab || status?.herdrTab) && !matchesTrackedTab(job, status)) return false;
 			unreadableStatusRuns.delete(job.asyncId);
 			if (!bridgeAlreadyRequired) {
 				const bridgeEligibility = externalJobBridgeEligibility(status?.steps);
@@ -808,8 +821,22 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		const info = data as AsyncStartedEvent;
 		if (!info.id) return;
 		if (typeof state.currentSessionId === "string" && info.sessionId !== state.currentSessionId) return;
+		const existingJob = state.asyncJobs.get(info.id);
+		if (existingJob?.herdrTab) return scheduleJobRefresh(info.id, 0);
 		const now = Date.now();
 		const asyncDir = info.asyncDir ?? path.join(asyncDirRoot, info.id);
+		if (info.herdrTab) {
+			if (!info.completionOwnerId || info.completionOwnerId !== state.completionOwnerId
+				|| !/^[a-zA-Z0-9_-]+$/u.test(info.id) || asyncDir !== path.join(asyncDirRoot, info.id)) return;
+			try {
+				const status = readStatus(asyncDir);
+				if (!status?.herdrTab || status.completionOwnerId !== info.completionOwnerId || isTerminalJobStatus(status.state)
+					|| !matchesTabParent(status, info.id, state.currentSessionId, state.supervisorOwnerSessionId ?? null)) return;
+			} catch {
+				reportSessionWarning(state, `Cannot verify Windows Herdr run ${info.id}. Check the original Tab; do not redispatch.`);
+				return;
+			}
+		}
 		const rawAgents = info.agents?.length ? info.agents : info.chain && info.chain.length > 0 ? info.chain : info.agent ? [info.agent] : undefined;
 		const validParallelGroups = normalizeParallelGroups(info.parallelGroups, Number.MAX_SAFE_INTEGER, info.chainStepCount ?? Number.MAX_SAFE_INTEGER);
 		const firstGroup = validParallelGroups.find((group) => group.start === 0);
@@ -817,7 +844,6 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		const agents = firstGroupCount && firstGroupCount > 0
 			? rawAgents?.slice(0, firstGroupCount)
 			: rawAgents;
-		const existingJob = state.asyncJobs.get(info.id);
 		const sessionRoot = state.liveAsyncSessionRoots?.get(info.id) ?? existingJob?.sessionRoot;
 		state.liveAsyncSessionRoots?.delete(info.id);
 		externalJobBridgeRuns.delete(info.id);
@@ -865,6 +891,8 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		const asyncId = result.id;
 		if (!asyncId) return;
 		const job = state.asyncJobs.get(asyncId);
+		// An event can lag a restore. Only the original status advances a Tab or arms cleanup.
+		if (job?.herdrTab) return scheduleJobRefresh(asyncId, 0);
 		let nestedRefreshFailed = false;
 		if (job) {
 			job.status = result.state ?? (result.success ? "complete" : "failed");
@@ -935,7 +963,7 @@ export function createAsyncJobTracker(pi: Pick<ExtensionAPI, "events">, state: S
 		try {
 			// A workflow whose Pi exited is repaired here, in the session that owns it, which then delivers its notice.
 			runs = listAsyncRuns(asyncDirRoot, {
-				states: ["queued", "running"], sessionId: state.currentSessionId, resultsDir, kill: options.kill, now: options.now, adoptCompletionOwnerId: state.completionOwnerId,
+				states: ["queued", "running"], sessionId: state.currentSessionId, parentPiSessionId: state.supervisorOwnerSessionId ?? null, resultsDir, kill: options.kill, now: options.now, adoptCompletionOwnerId: state.completionOwnerId,
 				onUnreadableActiveRun: (runId, asyncDir) => unreadable.push({ runId, asyncDir }),
 			}, observeStatus);
 		} catch (error) {

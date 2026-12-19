@@ -677,7 +677,9 @@ Each completion notice is a custom message with `customType: "subagent-notify"`.
 
 Entries can also carry other values the notice text is built from, such as `scheduleOrigin` and `watchdogBlockers`. The output previews are only in `content`.
 
-Detached children do not stop when the session does. They are the host process's children, not the session's, so the run keeps going, completes, and notifies nobody. What is lost is the notification, not the work.
+Detached children do not stop when the session does. They are the host process's children, not the session's, so the run can finish without notifying a live parent.
+
+For Windows Herdr Tabs, the original session can recover an undelivered result. The watcher checks the run directory, session file or ID, parent UUID, child Pi session and latest private Bridge receipt. A detached foreground receipt uses the placed-run journal instead of an async status. A pending `subagent-notify` wake with a Tab receipt is recorded before enqueueing. On restart the notifier checks the active branch for the delivered message and revalidates the receipt before replaying a missing wake. Concurrent managers cannot both claim that wake. This is notice recovery, not proof of parent acceptance. Never derive a result or permission to control a window from a lifecycle event, an inherited session or a matching pane handle.
 
 This matters because "is the parent busy?" is the wrong idle signal. A parent that launches a detached run and hands control back — which is what the async launch output tells it to do — is not prompting, streaming, compacting, or running a shell command. A host that reaps sessions on those signals alone will dispose exactly the session that was waiting to be woken.
 

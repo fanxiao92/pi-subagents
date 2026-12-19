@@ -9,6 +9,7 @@ import registerSubagentNotify, { createCompletionSendRegistry } from "../../src/
 import { createResultDeliveryOwnership } from "../../src/runs/background/result-delivery-ownership.ts";
 import { writeAsyncResultFile } from "../../src/runs/background/result-files.ts";
 import { createResultWatcher } from "../../src/runs/background/result-watcher.ts";
+import { closePlacedRunPanes, openPlacedRunPanes } from "../../src/runs/shared/placed-run-panes.ts";
 import type { SubagentState } from "../../src/shared/types.ts";
 
 test("Windows recovery launcher actually preloads the disconnect probe under a spaced Unicode path", { skip: process.platform !== "win32" }, t => {
@@ -45,15 +46,15 @@ function recovery(t: TestContext) {
 	fs.writeFileSync(path.join(runtime, "launch.json"), JSON.stringify({ ...tab, runId: bridge, sourceRunId: runId, parentSessionId: parent }));
 	fs.writeFileSync(path.join(runtime, "manifest.json"), JSON.stringify({ runId: bridge, nativeSessionId: receipt.nativeSessionId }));
 	fs.writeFileSync(path.join(runtime, "receipt.json"), JSON.stringify(receipt));
-	const status = { runId, sessionId, completionOwnerId: "owner", mode: "single", state: "complete", steps: [],
+	const status = { runId, sessionId, completionOwnerId: "owner", completionOwnerProcess: { pid: process.pid }, mode: "single", state: "complete", steps: [],
 		herdrTab: { state: "attached", ...tab }, herdrParentSessionId: parent, herdrBridgeRunId: bridge };
 	fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
-	const result = { id: runId, runId, sessionId, asyncDir, completionOwnerId: "owner", state: "complete", success: true,
+	const result = { id: runId, runId, sessionId, asyncDir, completionOwnerId: "owner", completionOwnerProcess: status.completionOwnerProcess, state: "complete", success: true,
 		results: [{ agent: "worker", success: true, output: "verified", nativeMachine: { provider: "herdr", machineId: "local", receipt } }] };
 	const publish = (value: Record<string, unknown> = result) => writeAsyncResultFile(path.join(root, `${runId}.json`), value);
-	const open = (branch: unknown[] = []) => {
+	const open = (branch: unknown[] = [], owner = "owner", batch = false) => {
 		const state: SubagentState = {
-			baseCwd: root, currentSessionId: sessionId, supervisorOwnerSessionId: parent, completionOwnerId: "owner",
+			baseCwd: root, currentSessionId: sessionId, supervisorOwnerSessionId: parent, completionOwnerId: owner,
 			asyncJobs: new Map(), foregroundControls: new Map(), lastForegroundControlId: null, cleanupTimers: new Map(),
 			lastUiContext: null, poller: null, completionSeen: new Map(), watcher: null, watcherRestartTimer: null,
 			resultFileCoalescer: { schedule: () => false, clear() {} },
@@ -66,13 +67,13 @@ function recovery(t: TestContext) {
 		};
 		const ownership = createResultDeliveryOwnership(state);
 		const deferred: Array<() => void> = [];
-		const notifier = registerSubagentNotify(pi, state, { ownership, asyncDirRoot, batchConfig: { enabled: false }, sendRegistry: createCompletionSendRegistry(),
+		const notifier = registerSubagentNotify(pi, state, { ownership, asyncDirRoot, batchConfig: { enabled: batch }, sendRegistry: createCompletionSendRegistry(),
 			timers: { setTimeout: fn => deferred.push(fn), clearTimeout() {} } });
 		notifier.bindSession({ getSessionId: () => parent, getBranch: () => branch as never[] });
 		const watcher = createResultWatcher(pi, state, root, 60_000, { notifier, ownership, asyncDirRoot });
 		const close = () => { watcher.stopResultWatcher(); notifier.dispose(); };
 		t.after(close);
-		return { watcher, sends, close, start: () => deferred.splice(0).forEach(fn => fn()) };
+		return { watcher, notifier, sends, close, start: () => deferred.splice(0).forEach(fn => fn()) };
 	};
 	return { publish, open, result, receipt, runtime };
 }
@@ -106,6 +107,18 @@ test("restore ignores an earlier turn, another child and ambiguous receipts with
 	assert.equal(sends.length, 1);
 });
 
+test("a partial Tab result cannot bypass the original status by omitting both asyncDir and receipt", async t => {
+	const { publish, open, result } = recovery(t);
+	const { watcher, sends } = open();
+	publish({ ...result, asyncDir: undefined, results: [{ agent: "worker", success: true }] });
+	await watcher.deliverPendingResults();
+	assert.equal(sends.length, 0);
+	assert.equal(watcher.hasPendingResults(), true);
+	publish();
+	await watcher.deliverPendingResults();
+	assert.equal(sends.length, 1);
+});
+
 test("a republished result after a cold restart cannot wake the same parent twice", async t => {
 	const { publish, open, result } = recovery(t);
 	publish();
@@ -133,6 +146,88 @@ test("an unstarted Tab wake survives a process loss without session_shutdown and
 	publish();
 	await next.watcher.deliverPendingResults();
 	assert.equal(next.sends.length, 1);
+});
+
+test("a result already queued for batching cannot repeat a wake replayed before the batch flushes", async t => {
+	const { result, open } = recovery(t);
+	const branch: unknown[] = [];
+	const first = open(branch);
+	assert.equal(await first.notifier.deliver(result), true);
+	first.close();
+	const next = open(branch, "owner", true);
+	const delivery = next.notifier.deliver(result);
+	assert.equal(next.sends.length, 0);
+	next.start(); // the pending entry fires before the batch timer
+	assert.equal(await delivery, true);
+	assert.deepEqual(next.sends, first.sends);
+});
+
+test("a second manager cannot replay the same pending Tab wake or win it by scanning the result", async t => {
+	const { publish, open } = recovery(t);
+	const branch: unknown[] = [];
+	publish();
+	const first = open(branch);
+	await first.watcher.deliverPendingResults();
+	assert.equal(first.sends.length, 1);
+	const contender = open([...branch]);
+	contender.start();
+	publish();
+	await contender.watcher.deliverPendingResults();
+	assert.equal(contender.sends.length, 0);
+	assert.equal(contender.watcher.hasPendingResults(), true);
+	first.close();
+	const replacement = open([...branch], "another-process");
+	replacement.start();
+	assert.equal(replacement.sends.length, 0, "the original process is still alive");
+});
+
+test("a restored transcript cannot reclaim a Windows Tab or mark it closed on an unknown server", async t => {
+	const { receipt, runtime, result } = recovery(t);
+	const journalDir = path.join(path.dirname(path.dirname(runtime)), "herdr-run-journal");
+	fs.mkdirSync(journalDir);
+	const runId = path.basename(runtime), sessionFile = path.join(runtime, "child.jsonl");
+	fs.writeFileSync(path.join(journalDir, `${runId}.json`), JSON.stringify({ version: 1, sourceRunId: receipt.runId, sessionFile, state: "ready",
+		identity: { runId, parentSessionId: receipt.parentSessionId, nativeSessionId: receipt.nativeSessionId, workspaceId: "w1", tabId: "w1:t2", paneId: "w1:p2" },
+		machine: { provider: "herdr", windowsParent: { sessionId: receipt.parentSessionId, sessionFile: result.sessionId } } }));
+	let calls = 0;
+	const hostFor = async () => ({
+		async connect() { calls++; return { async close() {} }; },
+		async closeOwnedPane() { throw new Error("Separate release required"); },
+		async panes() { throw new Error("Unknown server"); },
+	}) as never;
+	for (const match of [{ sourceRunId: receipt.runId }, { sessionFile }]) {
+		const outcome = await closePlacedRunPanes(match, { journalDir, hostFor });
+		assert.equal(outcome.closed, 0);
+		assert.equal(outcome.failures.length, 1);
+		assert.equal(openPlacedRunPanes(match, journalDir).length, 1);
+	}
+	assert.equal(calls, 0);
+});
+
+test("a detached foreground wake checks the original journal and latest receipt even after its Tab closes", async t => {
+	const { open, receipt, runtime, result } = recovery(t);
+	const branch: unknown[] = [];
+	const journal = path.join(path.dirname(path.dirname(runtime)), "herdr-run-journal");
+	fs.mkdirSync(journal);
+	const runId = path.basename(runtime);
+	const launchFile = path.join(runtime, "launch.json");
+	fs.writeFileSync(launchFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(launchFile, "utf8")), launcherId: "owner", launcherProcess: { pid: process.pid } }));
+	fs.writeFileSync(path.join(journal, `${runId}.json`), JSON.stringify({ version: 1, sourceRunId: receipt.runId, state: "closed",
+		identity: { runId, parentSessionId: receipt.parentSessionId, nativeSessionId: receipt.nativeSessionId, workspaceId: "w1", tabId: "w1:t2", paneId: "w1:p2" },
+		machine: { provider: "herdr", windowsParent: { sessionId: receipt.parentSessionId, sessionFile: result.sessionId } } }));
+	fs.unlinkSync(path.join(result.asyncDir, "status.json")); // foreground has no async status
+	const original = open(branch);
+	assert.equal(await original.notifier.deliver({ ...result, source: "foreground" }), true);
+	assert.equal(original.sends.length, 1);
+	original.close();
+	const restored = open(branch);
+	restored.start();
+	assert.deepEqual(restored.sends, original.sends);
+	restored.close();
+	fs.writeFileSync(path.join(runtime, "receipt.json"), JSON.stringify({ ...receipt, requestId: "2_9876543210" }));
+	const stale = open(branch);
+	stale.start();
+	assert.equal(stale.sends.length, 0);
 });
 
 test("a pending wake cannot claim a superseded Bridge request when the parent reopens", async t => {

@@ -21,8 +21,8 @@ async function until<T>(read: () => T | Promise<T>, what: string): Promise<NonNu
 }
 
 // A missing writer, a reused PID or an inaccessible process is not proof of exit.
-function writersExited(log: string, background: boolean, children: number): boolean {
-	const expected = new Map([["parent", 1], ["child", children], ["runner", background ? children : 0]]);
+function writersExited(log: string, background: boolean, children: number, reopened = false): boolean {
+	const expected = new Map([["parent", reopened ? 2 : 1], ["child", children], ["runner", background ? children : 0]]);
 	const pids = new Set<number>();
 	for (const entry of log.trimEnd().split("\n")) {
 		const match = /^(parent|child|runner):([1-9]\d*)$/u.exec(entry);
@@ -37,6 +37,21 @@ function writersExited(log: string, background: boolean, children: number): bool
 	}
 	return [...expected.values()].every(count => count === 0);
 }
+
+test("recovery writer accounting requires both distinct parent processes to have exited only on reopen", t => {
+	t.mock.method(process, "kill", ((pid: number, signal?: NodeJS.Signals | 0) => {
+		assert.equal(signal, 0);
+		if (pid === 55) return true;
+		throw Object.assign(new Error("exited"), { code: "ESRCH" });
+	}) as typeof process.kill);
+	const log = "parent:11\nrunner:22\nchild:33\n";
+	assert.equal(writersExited(log, true, 1), true);
+	assert.equal(writersExited(log + "parent:44\n", true, 1, true), true);
+	assert.equal(writersExited(log + "parent:44\n", true, 1), false);
+	for (const extra of ["", "parent:11\n", "parent:55\n", "parent:44\nparent:66\n"]) {
+		assert.equal(writersExited(log + extra, true, 1, true), false);
+	}
+});
 
 const scenarios = ["foreground", "background", "wrong-channel", "interrupted", "lost-result", "lost-tool", "decision", "refused", "aborted", "failed", "idle-resume", "busy-follow-up", ...recoveryCases] as const;
 for (const scenario of scenarios) for (const shell of scenario === "foreground" ? ["PowerShell", "Git Bash"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled }, async (t) => {
@@ -265,7 +280,7 @@ export default function(pi) {
 			if (!current.isDirectory() || current.ino === 0n || current.dev !== original.dev || current.ino !== original.ino
 				|| fs.realpathSync.native(root) !== root || !fs.lstatSync(ownerFile).isFile() || fs.readFileSync(ownerFile, "utf8") !== nonce) return retain(reason);
 			reason = "Pi, stub or background writer exit not confirmed";
-			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background, continuation ? 2 : 1)) return retain(reason);
+			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background, continuation ? 2 : 1, scenario === "offline-result")) return retain(reason);
 			reason = "fixture cleanup could not finish";
 			fs.rmSync(root, { recursive: true });
 			t.diagnostic(`cleaned ${path.basename(root)} after server and writer exit`);

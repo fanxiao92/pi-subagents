@@ -7,7 +7,7 @@ import { deliverAsyncRunStop } from "../runs/foreground/async-stop-action.ts";
 import { reconcileAsyncRun } from "../runs/background/stale-run-reconciler.ts";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor.ts";
 import { resolveCurrentSessionId } from "../shared/session-identity.ts";
-import { ownerSessionIds, ownsRun } from "../runs/shared/run-ownership.ts";
+import { ownerSessionIds, ownsRun, tabControlDenied } from "../runs/shared/run-ownership.ts";
 import {
 	type AsyncJobStep,
 	type Details,
@@ -628,7 +628,8 @@ function stopAsyncRun(
 	const initialStatus = readStatus(location.asyncDir);
 	const initialRunId = initialStatus?.runId ?? location.resolvedId ?? path.basename(location.asyncDir);
 	if (!initialStatus) throw new SubagentRpcError("not_found", `Status file not found for async run '${initialRunId}'.`);
-	if (!ownsRun(currentSessionId, initialStatus.sessionId)) {
+	const controller = { currentSessionId, supervisorOwnerSessionId: ctx.sessionManager.getSessionId(), completionOwnerId: options.state?.completionOwnerId };
+	if (!ownsRun(currentSessionId, initialStatus.sessionId) || tabControlDenied(initialStatus, path.basename(location.asyncDir), controller)) {
 		throw new SubagentRpcError("not_found", `Async run '${initialRunId}' was not found in the active session.`);
 	}
 
@@ -702,7 +703,7 @@ function stopAsyncRun(
 	}
 	const runId = status?.runId ?? initialRunId;
 	if (!status) throw new SubagentRpcError("not_found", `Status file not found for async run '${runId}'.`);
-	if (!ownsRun(currentSessionId, status.sessionId)) {
+	if (!ownsRun(currentSessionId, status.sessionId) || tabControlDenied(status, initialRunId, controller)) {
 		throw new SubagentRpcError("not_found", `Async run '${runId}' was not found in the active session.`);
 	}
 	const pausedWholeRun = status.state === "paused" && childId === undefined;
