@@ -316,7 +316,7 @@ They belong to the namespace `subagents`. Only the parent session gets them, and
 | [`subagent_schedule`](#subagent_schedule) | `create`, `list`, `show`, `history`, `pause`, `resume`, `run`, `run-due`, `delete` | `scheduledRuns.enabled: false` |
 | [`subagent_mission`](#subagent_mission) | `create`, `list`, `show`, `update`, `resolve-decision`, `attach-run`, `close` | `disabledFeatures` lists `missions` |
 | [`subagent_lane`](#subagent_lane) | `status`, `recordMerge`, `recordSupersession` | `lane-management` |
-| [`subagent_worktree`](#subagent_worktree) | `cleanup`, `discard`, `integrate`, `release` | `lane-management` |
+| [`subagent_worktree`](#subagent_worktree) | `cleanup`, `discard`, `prepare`, `integrate`, `release` | `lane-management` |
 | [`subagent_agent_edit`](#subagent_agent_edit) | `create`, `update`, `delete`, `eject`, `disable`, `enable`, `reset` | `agent-management` |
 | [`subagent_refine`](#subagent_refine) | `refine`, `show`, `rollback` | `agent-management` |
 | [`subagent_watchdog`](#subagent_watchdog) | `status`, `check`, `configure`, `recommend-model` | `watchdog` |
@@ -356,7 +356,7 @@ Records merge or replacement evidence for a lane in a parallel handoff manifest.
 
 ### `subagent_worktree`
 
-Cleans up or discards managed worktrees. Fields: `repo`, `mode` (`plan` or `apply`), `planId`, `handoffPath`, `cwd`. `cleanup` with `mode: "plan"` saves a plan; `mode: "apply"` with `repo` and the reviewed `planId` removes what the plan allows. `discard` takes `handoffPath` and is the separate, explicitly authorized destructive discard. See [Reviewed worktree cleanup](#reviewed-worktree-cleanup). For Windows Herdr `taskWorktrees`, use `integrate` or `release` with a [parent-approved checkout](#integrating-and-releasing-task-checkouts) instead.
+Cleans up or discards managed worktrees. Fields: `repo`, `mode` (`plan` or `apply`), `planId`, `handoffPath`, `cwd`. `cleanup` with `mode: "plan"` saves a plan; `mode: "apply"` with `repo` and the reviewed `planId` removes what the plan allows. `discard` takes `handoffPath` and is the separate, explicitly authorized destructive discard. See [Reviewed worktree cleanup](#reviewed-worktree-cleanup). For Windows Herdr `taskWorktrees`, use `prepare`, `integrate` or `release` with a [parent-approved checkout](#integrating-and-releasing-task-checkouts) instead.
 
 ### `subagent_agent_edit`
 
@@ -762,14 +762,23 @@ This is disabled by default. Session data may contain source code, paths, enviro
 
 Use `subagent_worktree` from the original Windows Herdr parent, in the same source checkout. This is separate from ordinary `worktree: true` cleanup. The parent chooses **one** reviewed task commit, destination, order and merge policy per call. Use full Git object IDs, the original spec and task key, and the child run ID (not the Tab number). Never infer approval from a settled request or a closed window. Set `authorized: true` only for the specific approved operation.
 
+To start tasks **from the integration branch**, first authorize its creation at the full SHA of the clean source HEAD. `prepare` takes only these four fields in `checkout`. It creates a new branch and exclusive `.integration` checkout, not a task or merge. It never adopts an existing branch or directory. Repeating a confirmed request verifies ownership without recreating anything.
+
 ```js
-const reviewed = { spec: "s1", task: "api", runId, baseCommit, commit, integrationBranch: "integrate/s1" };
+const target = { spec: "s1", integrationBranch: "integrate/s1" };
+subagent_worktree({ op: "prepare", checkout: { ...target, baseCommit: sourceHead, authorized: true } });
+```
+
+After confirmation, launch siblings with `options.baseRef: "refs/heads/integrate/s1"` and `options.taskWorktrees: { spec: "s1", baseCommit: sourceHead, keys: ["api", "ui"] }`. Use that exact ref and the new verified tip for later dependent launches. For the first merge `expectedHead` is `sourceHead`; for each subsequent merge supply the latest verified integration HEAD. Choose `ff-only`, `ff` or `no-ff` per review.
+
+```js
+const reviewed = { ...target, task: "api", runId, baseCommit, commit };
 subagent_worktree({ op: "integrate", checkout: {
-  ...reviewed, authorized: true, expectedHead: baseCommit, createIntegration: true, policy: "no-ff"
+  ...reviewed, authorized: true, expectedHead: sourceHead, policy: "no-ff"
 } });
 ```
 
-The first call creates a **new** branch and dedicated `.integration` checkout alongside the task checkouts. For each next call omit `createIntegration`, use the last verified integration HEAD as `expectedHead`, and choose `ff-only`, `ff` or `no-ff`. The parent checkout does not move. On conflict, drift, a busy repository or an uncertain result, stop and inspect the retained worktree and records. No automatic reset, retry or conflict resolution.
+Alternatively, when starting tasks **without** `prepare`, pass `createIntegration: true` and `expectedHead: baseCommit` on the first `integrate` to create the new branch and checkout then. Omit `createIntegration` otherwise. The parent checkout does not move. On conflict, drift, missing proof (including prepared branch and checkout reflogs), a busy repository or an uncertain result, stop and inspect the retained checkout and records. No automatic reset, retry or conflict resolution.
 
 Keep `baseCommit` pinned to the task's own allocation: the original base for parallel tasks, or the verified integration tip used to start a dependent task (for example, `baseRef: "refs/heads/integrate/s1"`). Never replace it with a later HEAD. An identical integration request keeps its original `expectedHead`; release uses the reviewed final HEAD. Only recorded integrations can explain movement of that integration ref.
 

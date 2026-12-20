@@ -71,7 +71,8 @@ async function fixture(t: TestContext) {
 		return { ...grant, writerPid: writer.pid, checkout, merge: { ...checkout, policy: "no-ff", createIntegration: true } };
 	}
 	const allowRemoval = guardRemovals(t, repo, path.dirname(integration));
-	return { root, repo, baseDir, baseCommit, ctx, integration, integrationBranch, writer, call, manage, allowRemoval };
+	const prepare = { spec, integrationBranch, baseCommit, authorized: true };
+	return { root, repo, baseDir, baseCommit, ctx, integration, integrationBranch, prepare, writer, call, manage, allowRemoval };
 }
 
 async function dependentFixture(t: TestContext) {
@@ -87,6 +88,288 @@ async function dependentFixture(t: TestContext) {
 
 describe("native task worktree management", () => {
 	installSingleExecutionHooks();
+	it("prepares a dedicated integration before any task and confirms the same request without replay", async t => {
+		const { repo, integration, prepare, call } = await fixture(t);
+		const result = await call("prepare", prepare);
+		assert.equal(result.error, false, result.text);
+		assert.equal(git(integration, "symbolic-ref", "HEAD"), `refs/heads/${prepare.integrationBranch}`);
+		assert.equal(git(integration, "rev-parse", "HEAD"), prepare.baseCommit);
+		const dir = path.join(repo, ".git", "pi-subagents", prepare.spec, "handoffs");
+		assert.deepEqual(fs.readdirSync(dir), [".integration.json"]);
+		const file = path.join(dir, ".integration.json"), evidence = fs.readFileSync(file, "utf8");
+		assert.deepEqual(JSON.parse(evidence).steps, []);
+		const before = git(repo, "worktree", "list", "--porcelain");
+		assert.match((await call("prepare", prepare)).text, /already prepared/iu);
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+		assert.equal(fs.readFileSync(file, "utf8"), evidence);
+		assert.equal(git(repo, "rev-parse", "HEAD"), prepare.baseCommit);
+	});
+
+	it("requires explicit parent approval and an idle, clean, exact source for preparation", async t => {
+		const { repo, baseDir, integration, prepare, call, manage } = await fixture(t);
+		const child = makeExecutor([], { worktreeBaseDir: baseDir }, false, undefined, false);
+		const before = git(repo, "worktree", "list", "--porcelain");
+		assert.match((await call("prepare", prepare, child)).text, /original parent/iu);
+		assert.match((await call("prepare", { ...prepare, authorized: false })).text, /authorization/iu);
+		assert.match((await manage("prepare", { checkout: prepare, cwd: repo })).text, /checkout/iu);
+		for (const change of [{ spec: "../s" }, { baseCommit: "HEAD" }, { baseCommit: "b".repeat(40) }, { integrationBranch: "bad..ref" }, { task: "api" }, { path: repo }]) {
+			const refused = await call("prepare", { ...prepare, ...change });
+			assert.equal(refused.error, true, refused.text);
+		}
+		const { withRepositoryWorktreeLock } = await import("../../src/runs/shared/worktree-lock.ts");
+		await withRepositoryWorktreeLock(repo, async () => assert.match((await call("prepare", prepare)).text, /busy/iu));
+		fs.writeFileSync(path.join(repo, "mine"), "keep");
+		git(repo, "config", "status.showUntrackedFiles", "no");
+		assert.match((await call("prepare", prepare)).text, /untracked/iu);
+		fs.writeFileSync(path.join(repo, ".git", "index.lock"), "occupied", { flag: "wx" });
+		assert.match((await call("prepare", prepare)).text, /Git lock/iu);
+		assert.equal(fs.readFileSync(path.join(repo, "mine"), "utf8"), "keep");
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+		assert.equal(git(repo, "branch", "--list", prepare.integrationBranch), "");
+		assert.equal(fs.existsSync(integration), false);
+	});
+
+	for (const occupied of ["branch", "empty path", "external checkout"]) {
+		it(`never adopts an existing ${occupied} during preparation`, async t => {
+			const { repo, integration, prepare, call } = await fixture(t);
+			if (occupied === "branch") git(repo, "branch", prepare.integrationBranch);
+			else if (occupied === "empty path") fs.mkdirSync(integration, { recursive: true });
+			else git(repo, "worktree", "add", "-q", "-b", prepare.integrationBranch, integration);
+			const refs = git(repo, "show-ref"), before = git(repo, "worktree", "list", "--porcelain");
+			assert.match((await call("prepare", prepare)).text, /occupied/iu);
+			assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+			assert.equal(git(repo, "show-ref"), refs);
+			assert.equal(fs.existsSync(path.join(repo, ".git", "pi-subagents", "s1", "handoffs", ".integration.json")), false);
+			if (occupied === "empty path") assert.deepEqual(fs.readdirSync(integration), []);
+		});
+	}
+
+	it("does not let Git adopt an empty directory that appears during preparation", async t => {
+		const { repo, integration, prepare, call } = await fixture(t);
+		const write = fs.writeFileSync;
+		const race = t.mock.method(fs, "writeFileSync", (file, data, options) => {
+			write(file, data, options);
+			if (typeof file === "string" && path.basename(file) === ".integration.json") fs.mkdirSync(integration, { recursive: true });
+		});
+		syncBuiltinESMExports();
+		t.after(() => { race.mock.restore(); syncBuiltinESMExports(); });
+		const blocked = await call("prepare", prepare);
+		assert.equal(blocked.error, true, blocked.text);
+		assert.deepEqual(fs.readdirSync(integration), []);
+		assert.equal(git(repo, "branch", "--list", prepare.integrationBranch), "");
+	});
+
+	it("rejects a stale or unproven prepared state and checks the first merge against its original owner", async t => {
+		const { repo, ctx, integration, prepare, call, writer } = await fixture(t);
+		const results = await Promise.all([call("prepare", prepare), call("prepare", prepare)]);
+		assert.equal(results.filter(r => !r.error && /^Prepared /u.test(r.text)).length, 1);
+		assert.equal(results.filter(r => !r.error && /^Already prepared /u.test(r.text)).length, 1);
+		const api = await writer("api", "api", { baseRef: `refs/heads/${prepare.integrationBranch}`, baseCommit: prepare.baseCommit });
+		const request = { ...api.checkout, policy: "ff-only" };
+		const other = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "other" } };
+		assert.equal((await call("prepare", prepare, undefined, other)).error, true);
+		assert.equal((await call("integrate", request, undefined, other)).error, true);
+		for (const change of [{ createIntegration: true }, { authorized: false }, { expectedHead: api.checkout.commit }, { integrationBranch: "elsewhere" }]) {
+			assert.equal((await call("integrate", { ...request, ...change })).error, true);
+		}
+		const file = path.join(path.dirname(api.handoffPath), ".integration.json"), original = fs.readFileSync(file, "utf8");
+		const state = JSON.parse(original);
+		for (const change of [{ preparation: undefined }, { checkoutId: "other" }, { head: request.commit }, { parentSessionId: "other" }, { preparing: true }]) {
+			const altered = JSON.stringify({ ...state, ...change });
+			fs.writeFileSync(file, altered);
+			const blocked = await call("prepare", prepare);
+			assert.equal(blocked.error, true, blocked.text);
+			assert.equal((await call("integrate", request)).error, true);
+			assert.equal(fs.readFileSync(file, "utf8"), altered);
+		}
+		fs.writeFileSync(file, original);
+		git(repo, "worktree", "lock", integration);
+		assert.match((await call("integrate", request)).text, /locked/iu);
+		assert.equal(git(integration, "rev-parse", "HEAD"), prepare.baseCommit);
+		assert.equal(git(api.cwd, "rev-parse", "HEAD"), request.commit);
+	});
+
+	it("refuses a same-SHA substitute for the prepared ref or the original source checkout", async t => {
+		const { repo, integration, prepare, call, writer } = await fixture(t);
+		const created = await call("prepare", prepare);
+		assert.equal(created.error, false, created.text);
+		const other = await writer("other");
+		assert.equal(other.baseCommit, prepare.baseCommit);
+		const denied = await call("integrate", { ...other.checkout, policy: "ff-only" });
+		assert.equal(denied.error, true, denied.text);
+		const api = await writer("api", "api", { baseRef: `refs/heads/${prepare.integrationBranch}`, baseCommit: prepare.baseCommit });
+		git(repo, "switch", "-qc", "another-source");
+		assert.match((await call("prepare", prepare)).text, /source changed/iu);
+		assert.match((await call("integrate", { ...api.checkout, policy: "ff-only" })).text, /source changed/iu);
+		assert.equal(git(integration, "rev-parse", "HEAD"), prepare.baseCommit);
+	});
+
+	it("preserves a prepared sibling and its merged peer on external drift even with a fresh expectedHead", { skip: process.platform !== "win32" }, async t => {
+		const { root, repo, integration, prepare, call, writer } = await fixture(t);
+		const { settle } = isolatedHost(t, root);
+		const created = await call("prepare", prepare);
+		assert.equal(created.error, false, created.text);
+		const initial = { baseRef: `refs/heads/${prepare.integrationBranch}`, baseCommit: prepare.baseCommit };
+		const api = await writer("api", "api", initial), ui = await writer("ui", "ui", initial);
+		const { requestId } = await settle(api);
+		const request = { ...api.checkout, policy: "ff-only" };
+		const merged = await call("integrate", request);
+		assert.equal(merged.error, false, merged.text);
+		assert.match((await call("integrate", request)).text, /already integrated/iu);
+		assert.match((await call("release", { ...ui.checkout, requestId, expectedHead: request.commit })).text, /not merged/iu);
+		git(integration, "commit", "-qm", "outside", "--allow-empty");
+		const moved = git(repo, "rev-parse", initial.baseRef), before = git(repo, "worktree", "list", "--porcelain");
+		for (const expectedHead of [request.commit, moved]) {
+			assert.equal((await call("integrate", { ...ui.checkout, policy: "no-ff", expectedHead })).error, true);
+			assert.match((await call("release", { ...api.checkout, requestId, expectedHead })).text, /changed|drift/iu);
+		}
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+	});
+
+	it("refuses a busy preparation record and a substituted integration checkout at the original tip", async t => {
+		const { root, repo, integration, prepare, call, writer } = await fixture(t);
+		const created = await call("prepare", prepare);
+		assert.equal(created.error, false, created.text);
+		const api = await writer("api", "api", { baseRef: `refs/heads/${prepare.integrationBranch}`, baseCommit: prepare.baseCommit });
+		const request = { ...api.checkout, policy: "ff-only" };
+		const file = path.join(path.dirname(api.handoffPath), ".integration.json"), original = fs.readFileSync(file, "utf8");
+		const lock = `${file}.write-lock`;
+		fs.mkdirSync(lock);
+		assert.match((await call("prepare", prepare)).text, /being updated/iu);
+		assert.match((await call("integrate", request)).text, /being updated/iu);
+		fs.renameSync(lock, `${lock}.retained`);
+		const saved = path.join(root, "saved");
+		git(repo, "worktree", "move", integration, saved);
+		git(saved, "switch", "-qc", "saved");
+		git(repo, "worktree", "add", "-q", integration, prepare.integrationBranch);
+		assert.match((await call("prepare", prepare)).text, /ownership/iu);
+		assert.match((await call("integrate", request)).text, /ownership/iu);
+		assert.equal(fs.readFileSync(file, "utf8"), original);
+		assert.equal(git(integration, "rev-parse", "HEAD"), prepare.baseCommit);
+	});
+
+	for (const phase of ["interrupted preparation", "published preparation", "first merge intent", "published merge"]) {
+		it(`retains uncertain work without replay after ${phase}`, async t => {
+			const { repo, integration, prepare, call, writer } = await fixture(t);
+			const file = path.join(repo, ".git", "pi-subagents", prepare.spec, "handoffs", ".integration.json");
+			const baseRef = `refs/heads/${prepare.integrationBranch}`;
+			let op = "prepare", target: object = prepare;
+			if (phase === "first merge intent" || phase === "published merge") {
+				const result = await call("prepare", prepare);
+				assert.equal(result.error, false, result.text);
+				const api = await writer("api", "api", { baseRef, baseCommit: prepare.baseCommit });
+				op = "integrate";
+				target = { ...api.checkout, policy: "no-ff" };
+			}
+			const rename = fs.renameSync;
+			let retained: string | undefined;
+			const race = t.mock.method(fs, "renameSync", (source, dest) => {
+				if (dest !== file || retained) return rename(source, dest);
+				if (phase === "published merge" && !JSON.parse(fs.readFileSync(source, "utf8")).steps[0]?.after) return rename(source, dest);
+				if (phase === "interrupted preparation") {
+					retained = git(integration, "rev-parse", "HEAD");
+					throw new Error("Simulated publication failure");
+				}
+				rename(source, dest);
+				git(integration, "commit", "-qm", "external", "--allow-empty");
+				retained = git(integration, "rev-parse", "HEAD");
+			});
+			syncBuiltinESMExports();
+			t.after(() => { race.mock.restore(); syncBuiltinESMExports(); });
+			const blocked = await call(op, target);
+			assert.ok(retained);
+			assert.equal(blocked.error, true, blocked.text);
+			assert.equal(git(repo, "rev-parse", baseRef), retained);
+			const evidence = fs.readFileSync(file, "utf8");
+			assert.equal((await call(op, target)).error, true);
+			assert.equal(fs.readFileSync(file, "utf8"), evidence);
+			assert.equal(git(repo, "rev-parse", baseRef), retained);
+		});
+	}
+
+	it("rejects a replaced branch even if the integration HEAD reflog never moved", async t => {
+		const { root, repo, integration, prepare, call, writer } = await fixture(t);
+		const created = await call("prepare", prepare);
+		assert.equal(created.error, false, created.text);
+		const baseRef = `refs/heads/${prepare.integrationBranch}`;
+		const api = await writer("api", "api", { baseRef, baseCommit: prepare.baseCommit });
+		const heads = git(integration, "reflog", "show", "HEAD");
+		// Keep both originals as evidence; recreate the ref without switching the linked checkout.
+		fs.renameSync(path.join(repo, ".git", baseRef), path.join(root, "saved-ref"));
+		fs.renameSync(path.join(repo, ".git", "logs", baseRef), path.join(root, "saved-log"));
+		git(repo, "update-ref", baseRef, prepare.baseCommit, "0".repeat(prepare.baseCommit.length));
+		assert.equal(git(integration, "reflog", "show", "HEAD"), heads);
+		assert.equal(git(repo, "reflog", "show", "--format=%H", baseRef), prepare.baseCommit);
+		assert.match((await call("prepare", prepare)).text, /changed|drift/iu);
+		assert.match((await call("integrate", { ...api.checkout, policy: "ff-only" })).text, /changed|drift/iu);
+		assert.equal(git(integration, "rev-parse", "HEAD"), prepare.baseCommit);
+	});
+
+	it("does not adopt a re-created prepared branch at the same SHA in the same checkout", async t => {
+		const { repo, integration, prepare, call, writer } = await fixture(t);
+		const created = await call("prepare", prepare);
+		assert.equal(created.error, false, created.text);
+		const baseRef = `refs/heads/${prepare.integrationBranch}`;
+		const api = await writer("api", "api", { baseRef, baseCommit: prepare.baseCommit });
+		git(integration, "branch", "-m", "saved");
+		git(integration, "switch", "-qc", prepare.integrationBranch);
+		assert.equal(git(repo, "rev-parse", baseRef), prepare.baseCommit);
+		const before = git(repo, "worktree", "list", "--porcelain");
+		for (const [op, target] of [["prepare", prepare], ["integrate", { ...api.checkout, policy: "ff-only" }]] as const) {
+			const result = await call(op, target);
+			assert.equal(result.error, true, result.text);
+			assert.match(result.text, /changed|drift/iu);
+		}
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), before);
+	});
+
+	it("integrates two siblings from the prepared ref and their dependent, then releases only the three reviewed writers", { skip: process.platform !== "win32" }, async t => {
+		const { root, repo, integration, prepare, writer, call, allowRemoval } = await fixture(t);
+		const { settle } = isolatedHost(t, root);
+		const prepared = await call("prepare", prepare);
+		assert.equal(prepared.error, false, prepared.text);
+		const baseRef = `refs/heads/${prepare.integrationBranch}`, initial = { baseRef, baseCommit: prepare.baseCommit };
+		const api = await writer("api", "api", initial), ui = await writer("ui", "ui", initial);
+		const deliveries = [await settle(api), await settle(ui)];
+		let tip = initial.baseCommit;
+		async function integrate(item: typeof api) {
+			assert.equal(git(item.cwd, "show", "-s", "--format=%P"), item.baseCommit);
+			const request = { ...item.checkout, expectedHead: tip, policy: "no-ff" };
+			const result = await call("integrate", request);
+			assert.equal(result.error, false, result.text);
+			assert.equal(git(integration, "show", "-s", "--format=%P"), `${tip} ${request.commit}`);
+			tip = git(repo, "rev-parse", baseRef);
+			t.diagnostic(result.text);
+			return request;
+		}
+		const first = await integrate(api);
+		const stale = await call("integrate", { ...ui.checkout, policy: "no-ff" });
+		assert.equal(stale.error, true, stale.text);
+		assert.equal(git(repo, "rev-parse", baseRef), tip);
+		const second = await integrate(ui);
+		const next = await writer("next", "next", { baseRef, baseCommit: tip });
+		for (const item of [api, ui]) assert.equal(fs.readFileSync(path.join(next.cwd, item.task), "utf8"), `${item.task} work`);
+		deliveries.push(await settle(next));
+		const third = await integrate(next);
+		for (const request of [first, second, third]) assert.match((await call("integrate", request)).text, /already integrated/iu);
+		assert.match((await call("prepare", prepare)).text, /already prepared/iu);
+		const refs = git(repo, "show-ref", "--heads");
+		for (const [i, item] of [api, ui, next].entries()) {
+			const request = { ...item.checkout, expectedHead: tip, requestId: deliveries[i]!.requestId };
+			assert.match((await call("release", { ...request, authorized: false })).text, /authorization/iu);
+			allowRemoval(item.task);
+			const released = await call("release", request);
+			assert.equal(released.error, false, released.text);
+			t.diagnostic(released.text);
+			assert.match((await call("release", request)).text, /already released/iu);
+			assert.equal(fs.existsSync(item.cwd), false);
+			assert.equal(fs.readFileSync(path.join(integration, item.task), "utf8"), `${item.task} work`);
+		}
+		assert.equal(git(repo, "worktree", "list", "--porcelain").match(/^worktree /gmu)?.length, 2);
+		assert.equal(git(repo, "show-ref", "--heads"), refs);
+		assert.equal(git(repo, "rev-parse", "HEAD"), prepare.baseCommit);
+	});
+
 	it("refuses base drift, wrong parents, unapproved commits, an occupied repository and an active Git operation before allocation", async t => {
 		const { repo, baseDir, ctx, integration, writer, call } = await fixture(t);
 		const { merge, cwd } = await writer("api");

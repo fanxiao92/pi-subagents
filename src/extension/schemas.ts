@@ -125,6 +125,12 @@ const ControlOverrides = Type.Object({
 	})),
 });
 
+const IntegrationTarget = {
+	spec: Type.String({ minLength: 1, maxLength: 64, pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]*$" }),
+	baseCommit: Type.String({ pattern: "^[a-f0-9]{40}([a-f0-9]{24})?$" }),
+	integrationBranch: Type.String({ minLength: 1 }), authorized: Type.Boolean(),
+};
+
 const SubagentParamProperties = {
 	agent: Type.Optional(Type.String({ description: "One-child agent or management target." })),
 	task: Type.Optional(Type.String({ description: "One-child task; requires agent." })),
@@ -148,11 +154,14 @@ const SubagentParamProperties = {
 	handoffPath: Type.Optional(Type.String({ description: "Existing manifest for worktree/lane actions." })),
 	repo: Type.Optional(Type.String({ description: "Cleanup repo; apply requires it." })),
 	planId: Type.Optional(Type.String({ description: "Reviewed cleanup plan for apply." })),
-	checkout: Type.Optional(Type.Object({
-		spec: Type.String(), task: Type.String(), runId: Type.String(), baseCommit: Type.String(), commit: Type.String(),
-		integrationBranch: Type.String(), expectedHead: Type.String(), authorized: Type.Boolean(), requestId: Type.Optional(Type.String()),
-		createIntegration: Type.Optional(Type.Boolean()), policy: Type.Optional(Type.String({ enum: ["ff-only", "ff", "no-ff"] })),
-	}, { additionalProperties: false })),
+	checkout: Type.Optional(Type.Unsafe({ anyOf: [
+		Type.Object(IntegrationTarget, { additionalProperties: false, description: "prepare only: authorize a new branch at source HEAD." }),
+		Type.Object({
+			...IntegrationTarget, task: Type.String(), runId: Type.String(), commit: Type.String(), expectedHead: Type.String(),
+			requestId: Type.Optional(Type.String()), createIntegration: Type.Optional(Type.Boolean()),
+			policy: Type.Optional(Type.String({ enum: ["ff-only", "ff", "no-ff"] })),
+		}, { additionalProperties: false }),
+	] })),
 	laneId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "Exact manifest run id for lane actions." })),
 	merge: Type.Optional(Type.Unsafe({ type: "object", additionalProperties: true, description: "lane.recordMerge evidence; read guide tool-reference." })),
 	supersession: Type.Optional(Type.Unsafe({ type: "object", additionalProperties: true, description: "lane.recordSupersession evidence; read guide tool-reference." })),

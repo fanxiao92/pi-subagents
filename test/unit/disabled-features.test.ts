@@ -22,7 +22,7 @@ const GROUPS: Array<{ name: string; config: ExtensionConfig; setting: string; pa
 		["watchdog", ["scope", "target", "thinking"], ["watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model"]],
 		["panes", ["focus"], ["inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close"]],
 		["missions", ["mission", "missionUpdate", "missionStatus", "missionScope", "missionId", "runMode", "runStatus", "summary"], ["mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close"]],
-		["lane-management", ["handoffPath", "laneId", "merge", "supersession", "repo", "planId", "checkout"], ["lane.status", "lane.recordMerge", "lane.recordSupersession", "worktree.discard", "worktree.cleanup", "worktree.integrate", "worktree.release"]],
+		["lane-management", ["handoffPath", "laneId", "merge", "supersession", "repo", "planId", "checkout"], ["lane.status", "lane.recordMerge", "lane.recordSupersession", "worktree.discard", "worktree.cleanup", "worktree.prepare", "worktree.integrate", "worktree.release"]],
 		["spawn-budget-grants", ["additional"], ["grant-spawn-budget"]],
 		["preflight", ["preflight"], []],
 		["lane-metadata", ["lane"], []],
@@ -158,6 +158,9 @@ describe("disabled feature discovery", () => {
 		assert.equal(result.isError, true);
 		assert.match(resultText(result), /Did you mean status\?.*Valid: .*doctor/);
 		assert.doesNotMatch(resultText(result), /watchdog\.|schedule\./);
+		assert.match(resultText(result), /worktree\.prepare/);
+		const hidden = await createExecutor({ disabledFeatures: ["lane-management"] }).executePublic("unknown-action", { action: "statsu" }, new AbortController().signal, undefined, ctx());
+		assert.doesNotMatch(resultText(hidden), /worktree\.|lane\./);
 	});
 
 	it("prepends a disabled-feature notice to the tool reference guide", async () => {

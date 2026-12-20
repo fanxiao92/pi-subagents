@@ -92,8 +92,8 @@ const LANE: Family = {
 const WORKTREE: Family = {
 	name: "subagent_worktree",
 	feature: "lane-management",
-	description: "Clean up subagent git worktrees (cleanup: mode plan, then apply with repo and the reviewed planId) or discard a lane's worktree by handoffPath. For taskWorktrees, integrate one authorized checkout at a time; release only a reviewed, merged checkout after writer and Tab exit.",
-	actions: opActions("worktree.", ["cleanup", "discard", "integrate", "release"]),
+	description: "Clean up subagent git worktrees (cleanup: mode plan, then apply with repo and the reviewed planId) or discard a lane's worktree by handoffPath. For taskWorktrees, prepare a new integration branch before launch with checkout {spec, integrationBranch, baseCommit, authorized}; integrate one approved task at a time; release only after merge and writer and Tab exit.",
+	actions: opActions("worktree.", ["cleanup", "discard", "prepare", "integrate", "release"]),
 	properties: fields(["repo", "mode", "planId", "handoffPath", "cwd", "checkout"], { mode: Type.Optional(Type.String({ enum: ["plan", "apply"] })), cwd }),
 };
 
@@ -169,7 +169,15 @@ function front(family: Family): Front {
 	return {
 		name: family.name,
 		description: family.description,
-		parameters: Type.Object(single ? family.properties : { op: ops(opValues), ...family.properties }, { additionalProperties: false }),
+		parameters: Type.Object(single ? family.properties : { op: ops(opValues), ...family.properties }, {
+			additionalProperties: false,
+			...(family === WORKTREE ? {
+				if: { properties: { op: { const: "prepare" } } },
+				// oxlint-disable-next-line unicorn/no-thenable -- JSON Schema conditional, not a promise method.
+				then: { required: ["checkout"], maxProperties: 2, properties: { checkout: { not: { required: ["task"] } } } },
+				else: { properties: { checkout: { required: ["task"] } } },
+			} : {}),
+		}),
 		exposure: "deferred",
 		namespace: SUBAGENTS_NAMESPACE,
 		...(family.scriptRefusal ? { scriptRefusal: family.scriptRefusal } : {}),

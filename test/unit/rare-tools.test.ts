@@ -111,6 +111,9 @@ it("send the executor each rare tool op as its old action with the flat fields",
 		["subagent_mission", { create: "mission.create", list: "mission.list", show: "mission.show", update: "mission.update", "resolve-decision": "mission.resolve-decision", "attach-run": "mission.attach-run", close: "mission.close" }, { missionId: "m1", id: "r1" }],
 		["subagent_lane", { status: "lane.status", recordMerge: "lane.recordMerge", recordSupersession: "lane.recordSupersession" }, { handoffPath: "h.json", laneId: "l1" }],
 		["subagent_worktree", { cleanup: "worktree.cleanup", discard: "worktree.discard" }, { repo: "/repo", mode: "plan" }],
+		["subagent_worktree", { prepare: "worktree.prepare" }, { checkout: {
+			spec: "s1", integrationBranch: "integrate/s1", baseCommit: "a".repeat(40), authorized: true,
+		} }],
 		["subagent_worktree", { integrate: "worktree.integrate", release: "worktree.release" }, { checkout: {
 			spec: "s1", task: "api", runId: "child", baseCommit: "a".repeat(40), commit: "b".repeat(40),
 			integrationBranch: "integrate/s1", expectedHead: "a".repeat(40), authorized: false,
@@ -141,6 +144,17 @@ it("send the executor each rare tool op as its old action with the flat fields",
 		await tools.get(name)!("call", params, undefined, undefined, {});
 		assert.deepEqual(requests, expected, `${name} ${JSON.stringify(params)}`);
 	}
+});
+
+it("keeps preparation separate from task and cleanup inputs", () => {
+	const schema = rareFronts(undefined).find(front => front.name === "subagent_worktree")!.parameters;
+	const checkout = { spec: "s1", integrationBranch: "integrate/s1", baseCommit: "a".repeat(40), authorized: true };
+	assert.ok(Value.Check(schema, { op: "prepare", checkout }));
+	for (const invalid of [
+		{ op: "prepare" }, { op: "prepare", checkout, cwd: "/other" }, { op: "integrate", checkout }, { op: "release", checkout },
+		...[{ path: "/other" }, { baseCommit: "HEAD" }, { authorized: undefined }, { task: "api", runId: "r1", commit: "b".repeat(40), expectedHead: checkout.baseCommit }]
+			.map(fields => ({ op: "prepare", checkout: { ...checkout, ...fields } })),
+	]) assert.equal(Value.Check(schema, invalid), false, JSON.stringify(invalid));
 });
 
 it("leave out exactly the rare tools of each disabled feature", () => {

@@ -246,8 +246,8 @@ import { waitCall } from "../../shared/wait-call.ts";
 import { FILL_IN, toolCall } from "../../shared/tool-call.ts";
 import { RESUME_OPTION_KEYS, type ResumeOptionKey } from "../../shared/resume-options.ts";
 
-const MUTATING_MANAGEMENT_ACTIONS = new Set(["command.yield", "command.cancel", "create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "worktree.integrate", "worktree.release", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
-const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["command.cancel", "delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "worktree.integrate", "worktree.release", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
+const MUTATING_MANAGEMENT_ACTIONS = new Set(["command.yield", "command.cancel", "create", "update", "delete", "eject", "disable", "enable", "reset", "grant-spawn-budget", "watchdog.configure", "mission.create", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close", "inspector.open", "inspector.close", "project.open", "project.close", "worktree.discard", "worktree.cleanup", "worktree.prepare", "worktree.integrate", "worktree.release", "lane.recordMerge", "lane.recordSupersession", "refine", "refine.rollback", "dismiss", "schedule.create", "schedule.pause", "schedule.resume", "schedule.run", "schedule.run-due", "schedule.delete"]);
+const DESTRUCTIVE_MANAGEMENT_ACTIONS = new Set(["command.cancel", "delete", "eject", "disable", "reset", "mission.close", "worktree.discard", "worktree.prepare", "worktree.integrate", "worktree.release", "refine.rollback", "inspector.close", "project.close", "stop", "interrupt", "schedule.delete"]);
 
 function resolveSteerDeliveryMode(mode: SubagentParamsLike["mode"]): SteerDeliveryMode | undefined {
 	return mode === "steer" || mode === "follow_up" || mode === "auto" ? mode : undefined;
@@ -356,7 +356,7 @@ export interface SubagentParamsLike {
 	mode?: SteerDeliveryMode | "plan" | "apply";
 	repo?: string;
 	planId?: string;
-	checkout?: import("../shared/task-integration.ts").TaskOperation;
+	checkout?: import("../shared/task-integration.ts").WorktreeOperation;
 	/** Internal script carrier (slash, prompt-workflow, scheduled, RPC, named resources). The model-facing tool rejects it. */
 	workflowScript?: string;
 	globalConcurrencyLimit?: number;
@@ -7416,7 +7416,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 				const reply = await deps.runSupervisorAction(omitUndefinedProperties({ action: "reply" as const, to, replyTo, message }));
 				return { ...reply, details: { mode: "management", results: [] } };
 			}
-			if (action === "worktree.integrate" || action === "worktree.release") {
+			if (action === "worktree.prepare" || action === "worktree.integrate" || action === "worktree.release") {
 				try {
 					if (deps.allowMutatingManagementActions === false || !requestPiSessionId) throw new Error("Task worktree management requires the original parent session.");
 					if (paramsWithResolvedCwd.cwd !== undefined || paramsWithResolvedCwd.repo !== undefined || paramsWithResolvedCwd.handoffPath !== undefined
@@ -7424,6 +7424,7 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 					const checkout = paramsWithResolvedCwd.checkout && { ...paramsWithResolvedCwd.checkout };
 					if (checkout?.authorized !== true) throw new Error("Explicit authorization required for this task operation.");
 					if (action === "worktree.release") {
+						if (!("task" in checkout)) throw new Error("Release requires a task checkout.");
 						const decision = managementActionAuthority(action, undefined, deps.config.authorityPolicy)?.decision;
 						if (decision === "forbid") throw new Error("Authority policy forbids worktree release.");
 						if (decision !== "auto" && (!ctx.hasUI || !await ctx.ui.confirm("Release this task checkout?", `${checkout.spec}/${checkout.task} at ${checkout.commit} in ${checkout.integrationBranch}@${checkout.expectedHead}. Keep local branches and evidence.`))) throw new Error("Worktree release requires interactive confirmation.");
@@ -8852,7 +8853,9 @@ export function createSubagentExecutor(deps: ExecutorDeps): {
 			: ` subagent_workflow takes a named workflow as name and a script file path as file. To run script text, pass it as ${toolCall("subagent_workflow", { script: FILL_IN })}, or write it in one \`\`\`js workflow block in the same reply and call ${toolCall("subagent_workflow")}.`;
 		let workflowLaunch: WorkflowLaunch | undefined;
 		const workflowResumeLaunch = workflowResumeLaunches.get(params);
-		if (publicParams.checkout !== undefined && publicParams.action !== "worktree.integrate" && publicParams.action !== "worktree.release") return errorResult("checkout is only valid for task integration or release.");
+		if (publicParams.action === "worktree.prepare") {
+			if (Object.keys(publicParams).some(key => key !== "action" && key !== "checkout")) return errorResult("Preparation takes only a checkout, not a caller-selected target.");
+		} else if (publicParams.checkout !== undefined && publicParams.action !== "worktree.integrate" && publicParams.action !== "worktree.release") return errorResult("checkout is only valid for integration preparation, task integration or release.");
 		if (publicParams.taskWorktrees !== undefined) {
 			const tasks = workflow === "parallel" ? publicParams.args?.tasks : publicParams.tasks;
 			if (!Array.isArray(tasks) || tasks.length !== publicParams.taskWorktrees?.keys?.length || tasks.some(item => item?.cwd !== undefined)) {

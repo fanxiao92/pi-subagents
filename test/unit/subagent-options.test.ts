@@ -26,6 +26,7 @@ const OPTION_SAMPLES: Record<string, unknown> = {
 	summary: "done", config: { name: "reviewer" }, globalConcurrencyLimit: 2, maxSubagentSpawnsPerRun: 3,
 	preflight: { version: 1, lanes: [] }, reuseFrom: "run-1", chatProgress: "off", baseRef: "main", lane: { version: 1, key: "lane-a" },
 	taskWorktrees: { spec: "s1", baseCommit: "a".repeat(40), keys: ["api", "ui"] },
+	checkout: { spec: "s1", integrationBranch: "integrate/s1", baseCommit: "a".repeat(40), authorized: false },
 	context: "fresh", timeoutMs: 1000, checkpointBeforeDeadlineMs: 100, toolTimeoutMs: 100, toolBudget: { hard: 3 },
 	usageBudget: { tokens: { hard: 10 } }, agentScope: "user", machine: "box", artifacts: false, includeProgress: true,
 	share: false, sessionDir: "/tmp/sessions", control: { enabled: false }, outputMode: "file-only", skill: "review",
@@ -139,6 +140,10 @@ describe("registered subagent tools with options", () => {
 			await assert.rejects(call("fanout:subagent_status", { view: "fleet" }), /Child-safe subagent fleet view is unavailable/);
 			await assert.rejects(call("subagent_status", { id: "missing-run", view: "transcript", lines: 5 }), /Transcript target: run missing-run/);
 			assert.throws(() => validateToolArguments(tools["parent:subagent_steer"], { type: "toolCall", id: "steer", name: "subagent_steer", arguments: { id: "missing-run", message: "focus", mode: "plan" } }), /mode: must be equal to one of the allowed values/);
+			const prepare = { op: "prepare", checkout: { spec: "s1", integrationBranch: "integrate/s1", baseCommit: "a".repeat(40), authorized: false } };
+			assert.deepEqual(validateToolArguments(tools["parent:subagent_worktree"], { type: "toolCall", id: "prepare", name: "subagent_worktree", arguments: prepare }), prepare);
+			await assert.rejects(call("subagent_worktree", prepare), /authorization/);
+			assert.equal(tools["fanout:subagent_worktree"], undefined);
 			assert.match(text(await call("subagent_schedule", { op: "create", file: "./flow.js", every: "1h", name: "nightly" })), /Trigger: every 1h/);
 			assert.match(text(await call("subagent_workflow", { validate: true, script: "return 1;" })), /"ok":true/);
 			await assert.rejects(call("subagent_workflow", { file: "./flow.js", script: "return 1;" }), /subagent_workflow: pass one of script, file or name/);
