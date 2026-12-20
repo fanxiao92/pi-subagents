@@ -7,13 +7,26 @@ export const managementObserver = `
   const observe = (ctx, evidence) => record({status:'management', id:ctx.sessionManager.getSessionId(),
     pid:process.pid, pane:process.env.HERDR_PANE_ID, evidence});
   const textOf = message => message.content.filter(c => c.type === 'text').map(c => c.text).join('\\n');
+  const approval = args => ({workflowRunId:args?.workflowRunId, key:args?.key});
   pi.on('message_end', ({message}, ctx) => {
     if (message.role === 'user') observe(ctx, {stage:'user', text:textOf(message)});
-    if (message.role === 'toolResult') observe(ctx, {stage:'result', name:message.toolName, id:message.toolCallId,
-      isError:message.isError, ...(message.toolName === 'subagent_worktree' ? {text:textOf(message)} : {})});
+    if (message.role !== 'toolResult') return;
+    const {toolName:name, toolCallId:id, isError, nestedCalls} = message;
+    observe(ctx, {stage:'result', name, id, isError,
+      ...(name === 'subagent' ? {workflowRunId:message.details?.runId} : {}),
+      ...(name === 'subagent_worktree' ? {text:textOf(message)} : {}),
+      ...(nestedCalls === undefined ? {} : {nestedCalls:{complete:nestedCalls?.complete,
+        calls:Array.isArray(nestedCalls?.calls) ? nestedCalls.calls.map(c => ({name:c?.name, id:c?.id,
+          status:c?.status, ...approval(c?.arguments)})) : null}})});
   });
-  pi.on('tool_execution_start', ({toolName:name, toolCallId:id, args}, ctx) => {
-    observe(ctx, {stage:'call', name, id, ...(name === 'subagent' ? {} : {args})});
+  pi.on('tool_execution_start', ({toolName:name, toolCallId:id, args, parentToolCallId}, ctx) => {
+    // Not all Pi projections include the parent. The IDs and the outer receipt are mandatory either way.
+    if (parentToolCallId !== undefined && (name !== 'subagent_launch' || parentToolCallId !== 'call_subagent')) {
+      observe(ctx, {stage:'unexpected-parent'});
+      return;
+    }
+    observe(ctx, {stage:'call', name, id, ...(name === 'subagent_launch' ? approval(args)
+      : name === 'subagent_worktree' || name === 'tool_search' ? {args} : {})});
   });
   pi.on('agent_settled', ({aborted}, ctx) => {
     const last = ctx.sessionManager.getBranch().findLast(e => e.type === 'message')?.message;
@@ -43,9 +56,18 @@ export function managementParent(parent: Parent, prompt: string, read: () => (Pa
 		if (e.id !== parent.id || e.pid !== parent.pid || e.pane !== parent.pane) throw new Error("Parent Pi identity changed");
 		return e.evidence;
 	});
-	const dispatch = [{ stage: "user", text: prompt }, { stage: "call", name: "subagent", id: "call_subagent" },
-		{ stage: "result", name: "subagent", id: "call_subagent", isError: false }, settled("observed")];
-	let previous = (): Evidence[] | undefined => checkPrefix(history(), dispatch) ? dispatch : undefined;
+	let previous = (): Evidence[] | undefined => {
+		// This foreground workflow uses the model call ID. Pi assigns /1 and /2 in start
+		// order, so bind each key to its own record on the same top-level toolResult.
+		const events = history(), id = "call_subagent";
+		const keys = events[2]?.key === "task-2" ? ["task-2", "task-1"] : ["task-1", "task-2"];
+		const approvals = keys.map((key, i) => ({ name: "subagent_launch", id: `${id}/${i + 1}`, workflowRunId: id, key }));
+		const dispatch = [{ stage: "user", text: prompt }, { stage: "call", name: "subagent", id },
+			...approvals.map(launch => ({ stage: "call", ...launch })),
+			{ stage: "result", name: "subagent", id, workflowRunId: id, isError: false,
+				nestedCalls: { complete: true, calls: approvals.map(launch => ({ ...launch, status: "ok" })) } }, settled("observed")];
+		return checkPrefix(events, dispatch) ? dispatch : undefined;
+	};
 	return {
 		ready: () => !!previous(),
 		begin(op: string, checkout: object, expectError = false) {
