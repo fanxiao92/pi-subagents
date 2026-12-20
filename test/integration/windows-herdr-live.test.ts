@@ -15,6 +15,7 @@ import type { SingleResult } from "../../src/shared/types.ts";
 import { continuationFixture } from "../support/windows-herdr-continuation.ts";
 import { assertRecoveryPanes, recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 import { startupProbe } from "../support/windows-herdr-startup.ts";
+import { managementObserver, managementParent, type managementStep } from "../support/windows-herdr-management.ts";
 
 // Opt in only. The Pi CLIs, Herdr TUI server, tool calls and Git checkouts are real.
 // A loopback model supplies deterministic completions. No Pi events or results are injected.
@@ -202,7 +203,7 @@ export default function(pi) {
     });
     return;
   }
-  ${recovery?.observer ?? fixture?.observer ?? ""}
+  ${integrating ? managementObserver : recovery?.observer ?? fixture?.observer ?? ""}
   if (${scenario === "async-handback"}) {
     pi.events.on('subagent:async-complete', ({id}) => {
       if (id.startsWith('manual_')) record({status: 'handback-queued', id});
@@ -293,8 +294,8 @@ export default function(pi) {
 	const question = `Read the checkout? ${randomUUID()}`, answer = refused ? JSON.stringify({ decision: "deny", reason: "checkout not approved" }) : `Proceed ${randomUUID()}`;
 	let asks = 0, replies = 0, continued = 0, failures = 0, waiting = false, turnId: string | undefined, runId: string | undefined;
 	let questionId: string | undefined, automatic = 0;
-	let operation: { op: string; checkout: object } | undefined, response: string | undefined, serial = 0;
-	const call = (name: string, args: object) => ({ tool_calls: [{ index: 0, id: `call_${name}${operation ? ++serial : ""}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+	let operation: ReturnType<typeof managementStep> | undefined;
+	const call = (name: string, args: object, id = `call_${name}`) => ({ tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 	const model = http.createServer(async (req, res) => {
 		let body = "";
 		for await (const chunk of req) body += chunk;
@@ -322,9 +323,7 @@ export default function(pi) {
 		}
 		if (operation && isParent) {
 			const declared = tools.some((t: { function: { name: string } }) => t.function.name === "subagent_worktree");
-			if (last.role === "user" && !declared) delta = call("tool_search", { query: "subagent_worktree" });
-			else if (declared && (last.role === "user" || last.tool_call_id?.startsWith("call_tool_search"))) delta = call("subagent_worktree", operation);
-			else { response = JSON.stringify(last.content); delta = { content: "observed operation" }; }
+			delta = operation.respond(last, declared, call);
 		} else if (recovery) {
 			delta = await recovery.respond(isParent, messages);
 		} else if (fixture) {
@@ -760,15 +759,25 @@ export default function(pi) {
 		assert.equal((await snapshot()).focused_pane_id, pane);
 		t.diagnostic(`${samples} focus/layout samples; parent clean at ${baseline[0]}`);
 		if (integrating) {
-			const manage = async (op: string, checkout: object) => {
-				await until(() => ready(owner), "parent ready for task operation");
-				operation = { op, checkout };
-				response = undefined;
-				await rpc.call("agent.prompt", { target: pane, text: `Perform the authorized ${op} check ${randomUUID()}` });
-				const text = await until(() => response, `parent Pi ${op} result`);
-				operation = undefined;
-				t.diagnostic(`${op}: ${text.slice(0, 420)}`);
-				return text;
+			const parentSession = sessions.find(e => e.pane === pane);
+			assert.ok(parentSession?.id && Number.isSafeInteger(parentSession.pid) && parentSession.pid > 0);
+			const gate = managementParent(parentSession, text, readEvents);
+			const manage = async (op: string, checkout: object, expectError = false) => {
+				await until(async () => gate.ready() && await ready(owner), "previous parent Pi settlement and interactive readiness");
+				const step = gate.begin(op, checkout, expectError);
+				operation = step;
+				const label = `${op} ${step.callId}`;
+				let acknowledged = false;
+				try {
+					await rpc.call("agent.prompt", { target: pane, text: step.prompt });
+					acknowledged = true;
+					const result = await until(step.result, `parent Pi ${label} result and settlement`);
+					t.diagnostic(`${label} settled: ${result.slice(0, 420)}`);
+					return result;
+				} catch (error) {
+					t.diagnostic(`${label}: Herdr ACK ${acknowledged ? "observed" : "unknown"}; ${step.progress()}`);
+					throw error;
+				} finally { operation = undefined; }
 			};
 			const integrationBranch = "integrate/test", baseCommit = baseline[0]!;
 			let expectedHead = baseCommit;
@@ -781,7 +790,7 @@ export default function(pi) {
 			}
 			for (const { key, head: commit, runId, requestId, pi, actual, branch, cwd } of writers) {
 				const checkout = { spec: "s1", task: key, runId, requestId, baseCommit, commit, integrationBranch, expectedHead, authorized: true };
-				const busy = await manage("release", checkout);
+				const busy = await manage("release", checkout, true);
 				assert.match(busy, /writer.*active/iu);
 				assert.match(busy, /window.*active/iu);
 				assert.ok(fs.existsSync(cwd));
@@ -794,7 +803,7 @@ export default function(pi) {
 				}, "writer process exit");
 				const view = await snapshot();
 				if (view.tabs.some(tab => tab.tab_id === pi.tab_id)) {
-					assert.match(await manage("release", checkout), /window.*active/iu);
+					assert.match(await manage("release", checkout, true), /window.*active/iu);
 					const current = await snapshot();
 					const owned = current.panes.filter((p: any) => p.tab_id === pi.tab_id) as { pane_id: string; terminal_id: string }[];
 					assert.equal(current.focused_pane_id, pane);
