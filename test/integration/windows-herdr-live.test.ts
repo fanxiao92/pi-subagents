@@ -8,12 +8,14 @@ import * as path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SocketRpcClient } from "../../src/runs/shared/herdr-connection.ts";
+import { resultPayloadPathForIndexedRun, resultPayloadPathForSessionRun } from "../../src/runs/background/result-files.ts";
 import { acquireTaskWorktree } from "../../src/runs/shared/worktree.ts";
 import { readParallelHandoffManifest, taskHandoffPath } from "../../src/runs/shared/parallel-handoff.ts";
 import type { SingleResult } from "../../src/shared/types.ts";
 import { continuationFixture } from "../support/windows-herdr-continuation.ts";
-import { recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
+import { assertRecoveryPanes, recoveryCases, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 import { startupProbe } from "../support/windows-herdr-startup.ts";
+import { managementObserver, managementParent, type managementStep } from "../support/windows-herdr-management.ts";
 
 // Opt in only. The Pi CLIs, Herdr TUI server, tool calls and Git checkouts are real.
 // A loopback model supplies deterministic completions. No Pi events or results are injected.
@@ -60,22 +62,27 @@ test("recovery writer accounting requires both distinct parent processes to have
 
 const scenarios = [
 	"foreground", "background", "wrong-channel", "interrupted", "lost-result",
-	"lost-tool", "decision", "refused", "aborted", "failed",
-	"parallel", "parallel-background", "parallel-conflict", "parallel-interrupted", "parallel-integration",
-	"idle-resume", "busy-follow-up", ...recoveryCases,
+	"lost-tool", "decision", "decision-handback", "decision-takeover", "refused", "aborted", "failed",
+	"parallel", "parallel-background", "parallel-conflict", "parallel-interrupted", "parallel-handback", "parallel-integration",
+	"idle-resume", "busy-follow-up", "handback", "in-flight", "async-handback",
+	...recoveryCases,
 ] as const;
 const host = process.env.PI_SUBAGENTS_WINDOWS_HERDR_HOST;
-for (const scenario of scenarios) for (const shell of scenario === "foreground" || scenario === "parallel" ? ["PowerShell", "Git Bash"] : scenario === "parallel-interrupted" ? ["PowerShell"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled || (scenario.startsWith("parallel") && scenario !== "parallel-integration" && !host) }, async (t) => {
+for (const scenario of scenarios) for (const shell of scenario === "foreground" || scenario === "parallel" ? ["PowerShell", "Git Bash"] : scenario === "parallel-interrupted" || scenario === "async-handback" ? ["PowerShell"] : ["Git Bash"]) test(`Windows Herdr: ${shell} ${scenario} native delegation`, { skip: !enabled || (!host && ((scenario.startsWith("parallel") && scenario !== "parallel-integration") || scenario === "offline-handback")) }, async (t) => {
 	const parallel = scenario.startsWith("parallel"), interrupted = scenario === "parallel-interrupted";
-	const asyncBatch = scenario === "parallel-background", integrating = scenario === "parallel-integration";
-	const withHost = (parallel && !integrating) || (!!host && recoveryCases.some(name => name === scenario));
+	const asyncBatch = scenario === "parallel-background", parallelHandback = scenario === "parallel-handback", integrating = scenario === "parallel-integration";
+	const takeover = scenario === "decision-takeover";
+	const manual = scenario.endsWith("handback") || scenario === "in-flight" || takeover;
+	const recoveryCase = recoveryCases.some(name => name === scenario);
+	const withHost = (parallel && !integrating) || (!!host && (manual || recoveryCase));
 	if (withHost) {
 		assert.ok(host && fs.statSync(host).isFile(), "Set PI_SUBAGENTS_WINDOWS_HERDR_HOST to the isolated pi-herdr-subagents src/index.js");
 		t.diagnostic(`host ${path.resolve(host)}`);
 	}
-	const refused = scenario === "refused", aborted = scenario === "aborted", decision = scenario === "decision" || refused || aborted;
+	const approved = scenario === "decision" || scenario === "decision-handback";
+	const refused = scenario === "refused", aborted = scenario === "aborted" || takeover, decision = approved || refused || aborted;
 	const continuation = scenario === "idle-resume" || scenario === "busy-follow-up";
-	const background = scenario === "background" || scenario === "lost-tool" || continuation || recoveryCases.some(name => name === scenario);
+	const background = scenario === "background" || scenario === "lost-tool" || continuation || scenario === "async-handback" || recoveryCase;
 	const fault = scenario === "wrong-channel" || scenario === "interrupted";
 	const herdr = executable("herdr.exe"), git = executable("git.exe");
 	assert.equal(execFileSync(herdr, ["--version"], { encoding: "utf8" }).trim(), "herdr 0.9.5");
@@ -106,9 +113,10 @@ for (const scenario of scenarios) for (const shell of scenario === "foreground" 
 	// Pass PATH explicitly at pane creation. Otherwise portable-pty reloads the registry PATH.
 	// An isolated built package may be tested against another Pi without changing the repository's dependencies.
 	const build = process.env.PI_SUBAGENTS_WINDOWS_HERDR_BUILD;
-	const cli = path.resolve(build ? path.dirname(build) : ".", "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+	const cli = path.resolve(process.env.PI_SUBAGENTS_NATIVE_PI_ROOT ?? path.join(build ? path.dirname(build) : ".", "node_modules/@earendil-works/pi-coding-agent"), "dist/cli.js");
 	const entry = build ? path.resolve(build, "bundle/index.js") : path.resolve(process.env.PI_SUBAGENTS_WINDOWS_HERDR_EXTENSION ?? "index.ts");
 	assert.ok(fs.existsSync(cli) && fs.existsSync(entry));
+	t.diagnostic(`isolated Pi CLI ${execFileSync(process.execPath, [cli, "--version"], { env, cwd: parent, encoding: "utf8" }).trim()}`);
 	// Negative cases replace only the isolated child process, never the parent/runner or its event stream.
 	const stub = path.join(bin, "interrupted.cjs"), attempts = path.join(root, "starts.txt");
 	if (fault) fs.writeFileSync(stub, `const fs = require('node:fs'), path = require('node:path');
@@ -126,7 +134,7 @@ process.exitCode = 7;`);
 	const preload = probeStartup ? `--require "${probeStartup.preload}" ` : "";
 	fs.writeFileSync(env.HERDR_CONFIG_PATH, `onboarding = false\n[terminal]\ndefault_shell = ${JSON.stringify(terminal)}\nshell_mode = "non_login"\n[update]\nversion_check = false\nmanifest_check = false\n`);
 	for (const cwd of [parent, child]) execFileSync(git, ["init", "-q"], { cwd, env });
-	const proof = randomUUID(), followUp = randomUUID(), reply = path.join(root, "reply.txt");
+	const proof = randomUUID(), followUp = randomUUID(), continuationId = randomUUID(), reply = path.join(root, "reply.txt");
 	fs.writeFileSync(path.join(child, "proof.txt"), proof);
 	execFileSync(git, ["add", "proof.txt"], { cwd: child, env });
 	execFileSync(git, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], { cwd: child, env });
@@ -156,12 +164,13 @@ process.exitCode = 7;`);
 	const observer = path.join(agent, "observer.ts"), observed = path.join(root, "observed.jsonl");
 	const readEvents = () => fs.existsSync(observed) ? fs.readFileSync(observed, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line)) : [];
 	const fixture = continuation ? continuationFixture(parent, child, scenario === "busy-follow-up", readEvents, until) : undefined;
-	const recovery = recoveryFixture(scenario, root, child, parent, proof, cli, readEvents, until, withHost);
+	const recovery = recoveryFixture(scenario, root, child, parent, proof, cli, readEvents, until, withHost, followUp);
 	fs.writeFileSync(path.join(bin, "pi.cmd"), recovery?.launch ?? `@echo off\r\n${interrupt}${cmdTrace}"${process.execPath}" ${preload}"${cli}" --offline --no-approve --no-context-files %*\r\n`);
 	fs.writeFileSync(observer, `import { appendFileSync, existsSync } from 'node:fs';
 export default function(pi) {
   if (process.argv[1] !== ${JSON.stringify(cli)}) throw new Error('Wrong test Pi executable');
   const writer = (role, pid) => appendFileSync(${JSON.stringify(writers)}, role + ':' + pid + '\\n');
+  // A new session reloads extensions in the same parent process.
   const record = value => appendFileSync(${JSON.stringify(observed)}, JSON.stringify(value) + '\\n');
   if (!globalThis.__recordedWriter) writer(process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'parent', process.pid);
   globalThis.__recordedWriter = true;
@@ -169,16 +178,22 @@ export default function(pi) {
   if (${parallel}) pi.on('session_start', (_, ctx) => record({status:'session', at:Date.now(), id:ctx.sessionManager.getSessionId(), pane:process.env.HERDR_PANE_ID, cwd:process.cwd(), pid:process.pid, file:ctx.sessionManager.getSessionFile()}));
   if (process.env.PI_SUBAGENTS_HERDR_BRIDGE) {
     ${recovery?.childObserver ?? ""}
+    let answered = false;
     pi.on('message_end', ({message}) => {
-      if (message.role === 'assistant' && message.content.some(c => c.text === 'interactive ${followUp}')) appendFileSync(${JSON.stringify(reply)}, 'seen');
+      if (message.role === 'assistant') answered = message.content.some(c => c.text === 'interactive ${followUp}');
+    });
+    pi.on('agent_settled', ({aborted}) => {
+      if (${parallelHandback} && !aborted) record({status:'writer-settled', pane:process.env.HERDR_PANE_ID});
+      if (answered && !aborted) appendFileSync(${JSON.stringify(reply)}, 'seen');
+      answered = false;
     });
     // Ask Pi for one real automatic continuation. The first clean stop has no proof.
     let continued = false;
-    if (${scenario === "decision"}) pi.on('agent_before_settle', event => {
+    if (${approved}) pi.on('agent_before_settle', event => {
       if (continued || event.outcome !== 'completed') return;
       continued = true;
       return { entries: [...event.entries, { type: 'custom_message', customType: 'finish-evidence',
-        content: 'Now report the evidence ${followUp}', display: true }], continue: true };
+        content: 'Now report the evidence ${continuationId}', display: true }], continue: true };
     });
     const loseWriter = ${interrupted} && process.cwd() === ${JSON.stringify(path.join(root, "worktrees", path.basename(parent), "s1", "api", path.basename(source)))};
     if (${scenario === "lost-result" || scenario === "lost-tool"} || loseWriter) pi.on('${scenario === "lost-tool" ? "tool_execution_start" : "before_agent_start"}', () => {
@@ -188,7 +203,22 @@ export default function(pi) {
     });
     return;
   }
-  ${recovery?.observer ?? fixture?.observer ?? ""}
+  ${integrating ? managementObserver : recovery?.observer ?? fixture?.observer ?? ""}
+  if (${scenario === "async-handback"}) {
+    pi.events.on('subagent:async-complete', ({id}) => {
+      if (id.startsWith('manual_')) record({status: 'handback-queued', id});
+    });
+    pi.on('message_end', ({message}) => {
+      if (message.role === 'assistant' && message.content.some(c => c.text === 'Original processed.')) record({status: 'original-finished'});
+    });
+    pi.on('message_start', ({message}, ctx) => {
+      if (message.customType !== 'subagent-notify') return;
+      for (const run of message.details.runs) {
+        const receipt = run.nativeMachine?.receipt;
+        if (receipt?.requestId.startsWith('manual_')) record({status: 'handback-started', id: run.runId, parent: ctx.sessionManager.getSessionId(), receipt});
+      }
+    });
+  }
   if (${decision}) {
     let question;
     pi.on('message_start', ({message}, ctx) => {
@@ -251,20 +281,29 @@ export default function(pi) {
 }`);
 	const tools = parallel ? "bash" : decision ? "read, contact_supervisor" : "read";
 	fs.writeFileSync(path.join(agent, "agents", "tabcheck.md"), `---\nname: tabcheck\ndescription: Check local evidence\ntools: ${tools}\n---\nReturn the requested evidence.`);
-	fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "local", defaultThinkingLevel: "off", defaultProjectTrust: "never", extensions: [integrationFile, entry, observer, ...(withHost ? [path.resolve(host!)] : [])], subagents: { asyncByDefault: false } }));
+	const extensions = [integrationFile, entry, observer];
+	if (withHost) extensions.push(path.resolve(host!));
+	if (manual) extensions.push(path.resolve("test/fixtures/herdr-manual-host.ts"));
+	fs.writeFileSync(path.join(agent, "settings.json"), JSON.stringify({ defaultProvider: "fixture", defaultModel: "local", defaultThinkingLevel: "off", defaultProjectTrust: "never", extensions, subagents: { asyncByDefault: false } }));
 	const completed = (e: { status: string }) => e.status === "completed" || e.status === "complete";
 	let parentResult: string | undefined, readResult: string | undefined, dispatches = 0;
+	const deliveries: string[] = [];
+	const firstAnswer = Promise.withResolvers<void>();
+	const written = new Set<string>();
+	let sawObsoleteInput = false;
 	const question = `Read the checkout? ${randomUUID()}`, answer = refused ? JSON.stringify({ decision: "deny", reason: "checkout not approved" }) : `Proceed ${randomUUID()}`;
 	let asks = 0, replies = 0, continued = 0, failures = 0, waiting = false, turnId: string | undefined, runId: string | undefined;
 	let questionId: string | undefined, automatic = 0;
-	let operation: { op: string; checkout: object } | undefined, response: string | undefined, serial = 0;
-	const call = (name: string, args: object) => ({ tool_calls: [{ index: 0, id: `call_${name}${operation ? ++serial : ""}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+	let operation: ReturnType<typeof managementStep> | undefined;
+	const call = (name: string, args: object, id = `call_${name}`) => ({ tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
 	const model = http.createServer(async (req, res) => {
 		let body = "";
 		for await (const chunk of req) body += chunk;
 		const { messages, tools } = JSON.parse(body);
 		const isParent = tools?.some((tool: { function: { name: string } }) => tool.function.name === "subagent");
 		const last = messages.at(-1);
+		if (!isParent && scenario === "in-flight") sawObsoleteInput ||= JSON.stringify(messages).includes("obsolete-autofollowup");
+		if (isParent && JSON.stringify(last.content).includes(followUp)) deliveries.push(JSON.stringify(last.content));
 		const tool = isParent ? "subagent" : parallel ? "bash" : "read";
 		const key = keys.find(k => JSON.stringify(messages).includes(`${k}-${proof}`));
 		const targetFile = integrating ? `${key}.txt` : file;
@@ -284,14 +323,12 @@ export default function(pi) {
 		}
 		if (operation && isParent) {
 			const declared = tools.some((t: { function: { name: string } }) => t.function.name === "subagent_worktree");
-			if (last.role === "user" && !declared) delta = call("tool_search", { query: "subagent_worktree" });
-			else if (declared && (last.role === "user" || last.tool_call_id?.startsWith("call_tool_search"))) delta = call("subagent_worktree", operation);
-			else { response = JSON.stringify(last.content); delta = { content: "observed operation" }; }
+			delta = operation.respond(last, declared, call);
 		} else if (recovery) {
 			delta = await recovery.respond(isParent, messages);
 		} else if (fixture) {
 			delta = await fixture.respond(isParent, messages);
-		} else if (scenario === "decision" && !isParent && history.includes(followUp)) {
+		} else if (approved && !isParent && history.includes(continuationId) && !history.includes(followUp)) {
 			automatic++;
 			delta = { content: readResult?.includes(proof) ? `verified ${proof}` : "invalid evidence" };
 		} else if (decision && !isParent && last.role === "user" && !asks) {
@@ -316,6 +353,12 @@ export default function(pi) {
 			delta = { content: `interactive ${followUp}` };
 		} else if (parallel && !isParent && last.role === "tool") {
 			const head = JSON.stringify(last.content).match(/[0-9a-f]{40}/u)?.[0];
+			if (parallelHandback && key && head) {
+				written.add(key);
+				await firstAnswer.promise; // Hold both final responses until the operator takes over api.
+				if (key === "api") await until(() => res.destroyed || readEvents().some(e => e.workflowKey === "task-2" && completed(e)), "unheld sibling delivery");
+				if (res.destroyed) return;
+			}
 			// Do not tell the parent a SHA: only the native result can supply Git identity.
 			// A long report must not push either checkout out of the workflow summary preview.
 			const report = asyncBatch && key === "api" ? " details".repeat(160) : "";
@@ -330,10 +373,16 @@ export default function(pi) {
 			if (parallel && !isParent) {
 				started.add(key!);
 				// Both Pis must be in flight; settle the second through the real bridge first.
-				if (!interrupted) await until(() => res.destroyed || (started.size === 2 && (key === "ui" || readEvents().some(e => e.workflowKey === "task-2" && completed(e)))), "both writers and reverse completion");
+				if (!interrupted) await until(() => res.destroyed || (started.size === 2 && (parallelHandback || key === "ui" || readEvents().some(e => e.workflowKey === "task-2" && completed(e)))), "both writers and reverse completion");
 				if (res.destroyed) return;
 			}
 			delta = call(tool, args);
+		}
+		if (scenario === "in-flight" && !isParent && last.role === "tool") await firstAnswer.promise;
+		// Keep the parent processing the original result while the retained Pi hands back a new turn.
+		if (scenario === "async-handback" && isParent && parentResult?.includes(`verified ${proof}`)) {
+			await firstAnswer.promise;
+			delta = { content: "Original processed." };
 		}
 		res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
 		for (const [fragment, reason] of [[{ role: "assistant", ...delta }, null], [{}, "content" in delta ? "stop" : "tool_calls"]]) {
@@ -370,7 +419,7 @@ export default function(pi) {
 			if (!current.isDirectory() || current.ino === 0n || current.dev !== original.dev || current.ino !== original.ino
 				|| fs.realpathSync.native(root) !== root || !fs.lstatSync(ownerFile).isFile() || fs.readFileSync(ownerFile, "utf8") !== nonce) return retain(reason);
 			reason = "Pi, stub or background writer exit not confirmed";
-			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background, continuation ? 2 : 1, scenario === "offline-result")) return retain(reason);
+			if (!fs.lstatSync(writers).isFile() || !writersExited(fs.readFileSync(writers, "utf8"), background, continuation ? 2 : 1, scenario === "offline-result" || scenario === "offline-handback")) return retain(reason);
 			reason = "fixture cleanup could not finish";
 			fs.rmSync(root, { recursive: true });
 			t.diagnostic(`cleaned ${path.basename(root)} after server and writer exit`);
@@ -382,7 +431,7 @@ export default function(pi) {
 	assert.equal(before.version, "0.9.5"); assert.equal(before.protocol, 22);
 	const launch = { cwd: parent, env: { PATH: env.PATH, PI_CODING_AGENT_DIR: agent } };
 	// Exercise Herdr's real 9 -> A transition before taking the baseline, without launching extra Pis.
-	if (scenario === "background") for (let i = 0; i < 9; i++) await rpc.call("workspace.create", { ...launch, focus: false });
+	if (background && !continuation) for (let i = 0; i < 9; i++) await rpc.call("workspace.create", { ...launch, focus: false });
 	const created = await rpc.call<{ root_pane: { pane_id: string; workspace_id: string } }>("workspace.create", { ...launch, focus: true });
 	const pane = created.root_pane.pane_id;
 	const letteredChild = scenario === "foreground" && shell === "Git Bash";
@@ -399,6 +448,41 @@ export default function(pi) {
 	const owner = await until(async () => (await snapshot()).agents.find(a => a.pane_id === pane && a.agent_session), "interactive parent Pi identity");
 	await rpc.call("agent.wait", { target: pane, until: ["idle"], timeout_ms: 45_000 }, 60_000);
 	if (letteredChild) for (let i = 0; i < 8; i++) await rpc.call("tab.create", { ...launch, workspace_id: owner.workspace_id, focus: false });
+	const controlLog = path.join(agent, "control.jsonl");
+	let request = 0;
+	async function fixtureCommand(target: string, action: string) {
+		const index = request++;
+		await rpc.call("agent.prompt", { target, text: `/fixture-control ${action}` });
+		const response = await until(() => fs.existsSync(controlLog) && fs.readFileSync(controlLog, "utf8").trim().split("\n")[index], `${action} command`);
+		const entry = JSON.parse(String(response));
+		assert.equal(entry.action, action);
+		t.diagnostic(`fixture ${action}: ${JSON.stringify(entry.answer)}`);
+		return entry;
+	}
+	async function control(target: string, action: string) {
+		return (await fixtureCommand(target, action)).answer;
+	}
+	// For positive transitions the optional host must handle the real operator command.
+	// Use the private hold only as a barrier before querying native status, never as a result.
+	async function change(target: string, action: "takeover" | "handback") {
+		if (!host) return control(target, action);
+		const { hostCommand, bridge, answer: prior } = await fixtureCommand(target, "status");
+		assert.equal(hostCommand, true, "the isolated child must register /herdr-subagents before control");
+		assert.match(bridge, /^[A-Za-z0-9_-]{8,96}$/u);
+		assert.equal(prior.state, action === "takeover" ? "automatic" : "manual");
+		const state = action === "takeover" ? "manual" : "automatic";
+		const file = path.join(agent, "pi-subagents", "herdr-runs", bridge, "control.json");
+		await rpc.call("agent.prompt", { target, text: `/herdr-subagents ${action}` });
+		await until(() => {
+			if (!fs.existsSync(file)) return;
+			const hold = JSON.parse(fs.readFileSync(file, "utf8"));
+			return hold.runId === prior.runId && hold.requestId === prior.requestId && hold.state === state;
+		}, `host ${action} for the same native request`);
+		const current = await control(target, "status");
+		assert.deepEqual(current, { ...prior, ok: true, state });
+		t.diagnostic(`/herdr-subagents ${action}: ${target} ${current.runId} / ${current.requestId} ${state}`);
+		return current;
+	}
 	// Idle can precede interactive readiness. Check both the name and the original pane before one submission.
 	let lastProbe = "";
 	const ready = async (pi: typeof owner, target = pi.pane_id) => {
@@ -421,13 +505,93 @@ export default function(pi) {
 		if (await ready(active, "parent")) return current;
 	}, "the same named parent ready to accept one prompt");
 	assert.equal(initial.focused_pane_id, pane);
+	if (recovery) assert.equal(initial.panes.length, initial.workspaces.length, "expected one initial pane per recovery workspace");
 	const text = fixture?.prompt ?? (parallel ? "Delegate both changes together." : "Delegate one evidence check.");
 	await rpc.call("agent.prompt", { target: pane, text });
+	if (scenario === "in-flight") {
+		await until(() => readResult || parentResult, "child tool response");
+		assert.ok(readResult?.includes(proof));
+		const running = (await snapshot()).agents.find(a => a.pane_id !== pane && a.agent_session);
+		assert.ok(running);
+		const beforeInput = await control(running.pane_id, "status");
+		assert.equal((await control(running.pane_id, "queue")).requested, true);
+		await rpc.call("agent.prompt", { target: running.pane_id, text: `Confirm ${followUp}` });
+		const held = await control(running.pane_id, "status");
+		assert.equal(held.state, "manual");
+		assert.notEqual(held.requestId, beforeInput.requestId);
+		assert.equal((await control(running.pane_id, "handback")).ok, false);
+		firstAnswer.resolve();
+		await until(() => fs.existsSync(reply) || parentResult, "interactive child response");
+		assert.equal(parentResult, undefined);
+		assert.equal((await change(running.pane_id, "handback")).ok, true);
+		const received = await until(() => parentResult, "original native tool result");
+		assert.ok(received.includes(`interactive ${followUp}`) && !received.includes(`verified ${proof}`));
+		const events = fs.readFileSync(observed, "utf8").trim().split("\n").map(line => JSON.parse(line));
+		assert.deepEqual(events.map(e => e.status), ["started", "completed", "result"]);
+		assert.equal(sawObsoleteInput, false);
+		assert.equal(events[2].machine.receipt.runId, held.runId);
+		assert.equal(events[2].machine.receipt.acceptanceObserved, true);
+		assert.equal(events[2].machine.receipt.requestId, held.requestId);
+		assert.equal(events[2].machine.receipt.state, "settled");
+		assert.equal((await control(running.pane_id, "handback")).requestId, held.requestId);
+		assert.equal(dispatches, 1);
+		assert.equal(deliveries.length, 1);
+		return;
+	}
 	if (recovery) {
 		await recovery.verify(t, initial, snapshot, owner, () => rpc.call("agent.prompt", { target: pane, text: "/reload" }));
+		if (scenario === "offline-handback") {
+			const original = (await snapshot()).agents.find(a => a.name?.startsWith("pi-") && a.workspace_id === owner.workspace_id)!;
+			await until(() => ready(original), "retained child after the first parent action");
+			await rpc.call("agent.prompt", { target: original.pane_id, text: `Confirm ${followUp}` });
+			await until(() => fs.existsSync(reply), "manual child answer before shutdown");
+			const { bridge, answer: held } = await fixtureCommand(original.pane_id, "status");
+			assert.match(bridge, /^[A-Za-z0-9_-]{8,96}$/u);
+			assert.equal(held.state, "manual");
+			assert.match(held.requestId, /^manual_[a-f0-9]{24}$/u);
+			const dir = path.join(agent, "pi-subagents", "herdr-runs", bridge);
+			const launch = JSON.parse(fs.readFileSync(path.join(dir, "launch.json"), "utf8"));
+			const { sessionFile, sessionId, delivery: { resultsDir, pid, completionOwnerId } } = launch.parent;
+			assert.equal(held.runId, launch.sourceRunId);
+			assert.equal(pid, readEvents().find(e => e.status === "bind").pid);
+			for (const location of [resultsDir, sessionFile]) {
+				const relative = path.relative(root, fs.realpathSync.native(location));
+				assert.ok(relative && !path.isAbsolute(relative) && !relative.startsWith(".."));
+			}
+			await rpc.call("agent.prompt", { target: pane, text: "/fixture-park-unread" });
+			await until(() => readEvents().some(e => e.status === "parked" && e.pid === pid && e.parent === sessionId), "original parent parked before publication");
+			const released = await change(original.pane_id, "handback");
+			assert.equal(released.requestId, held.requestId);
+			const indexed = () => resultPayloadPathForIndexedRun(resultsDir, held.requestId);
+			const bySession = () => resultPayloadPathForSessionRun(resultsDir, sessionFile, held.requestId);
+			const file = indexed();
+			assert.ok(file && file === bySession(), "native handback must already be indexed and unread");
+			const payload = JSON.parse(fs.readFileSync(file, "utf8"));
+			assert.partialDeepStrictEqual(payload, { id: held.requestId, runId: held.requestId, sessionId: sessionFile,
+				completionOwnerId, completionOwnerProcess: { pid }, results: [{ runId: held.runId, output: `interactive ${followUp}` }] });
+			assert.deepEqual(payload.results[0].nativeMachine.receipt, JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8")));
+			assert.equal(payload.notificationDeliveredAt, undefined);
+			assert.ok(!fs.readFileSync(sessionFile, "utf8").includes(held.requestId), "no pending notice in the old parent");
+			assert.equal(deliveries.length, 0);
+			assert.doesNotThrow(() => process.kill(pid, 0));
+			fs.writeFileSync(path.join(root, "resume"), held.requestId, { flag: "wx" });
+			const replacement = await recovery.verifyHandback(held.requestId, original);
+			assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+			assert.equal(indexed(), undefined);
+			assert.equal(bySession(), undefined);
+			assert.equal(deliveries.length, 1);
+			assert.ok(deliveries[0]!.includes(held.runId) && deliveries[0]!.includes(held.requestId));
+			const restored = await snapshot();
+			assert.equal(restored.tabs.length, initial.tabs.length + 1);
+			assert.equal(restored.focused_pane_id, initial.focused_pane_id);
+			for (const prior of [owner, original]) {
+				const now = restored.agents.find(a => a.pane_id === prior.pane_id);
+				for (const key of ["workspace_id", "tab_id", "terminal_id", "agent_session"] as const) assert.deepEqual(now?.[key], prior[key]);
+			}
+			t.diagnostic(`offline handback ${held.runId}/${held.requestId}: indexed before exit ${pid}, recovered and acknowledged once by ${replacement}; same child ${original.pane_id}`);
+		}
 		const log = fs.readFileSync(path.join(path.dirname(socket), "herdr-server.log"), "utf8");
-		assert.equal(log.includes('method="pane.split"'), false);
-		assert.equal(log.match(/event="pane\.spawned"/gu)?.length, 2);
+		assertRecoveryPanes(initial.panes.length, log);
 		return;
 	}
 	if (fixture) {
@@ -444,6 +608,8 @@ export default function(pi) {
 	}
 	if (parallel) {
 		let samples = 0;
+		let heldWriter: { pane: string; runId: string; requestId: string } | undefined;
+		let handedBack = false;
 		const result = await until(async () => {
 			const view = await snapshot();
 			probeStartup?.sample(view.agents, pane);
@@ -451,6 +617,26 @@ export default function(pi) {
 			assert.equal(view.workspaces.length, initial.workspaces.length);
 			assert.ok(view.panes.length <= initial.panes.length + 2 && view.tabs.length <= initial.tabs.length + 2);
 			samples++;
+			if (parallelHandback && written.size === 2 && !handedBack) {
+				const events = readEvents();
+				assert.equal(parentResult, undefined, "no batch result while the first writer is held");
+				if (!heldWriter) {
+					const grant = readParallelHandoffManifest(taskHandoffPath(path.join(parent, ".git"), "s1", "api"));
+					const tab = events.find(e => e.id === grant?.runId && e.workflowKey === "task-1" && e.herdrTab?.state === "attached")?.herdrTab;
+					if (!tab) return;
+					assert.ok(view.agents.some(a => a.pane_id === tab.paneId && a.terminal_id === tab.terminalId && a.tab_id === tab.tabId && a.workspace_id === owner.workspace_id && a.agent_session));
+					const held = await change(tab.paneId, "takeover");
+					assert.equal(held.runId, grant?.runId);
+					heldWriter = { pane: tab.paneId, runId: held.runId, requestId: held.requestId };
+					firstAnswer.resolve();
+				} else if (events.some(e => e.status === "writer-settled" && e.pane === heldWriter?.pane)) {
+					assert.deepEqual(events.filter(completed).map(e => e.workflowKey), ["task-2"]);
+					const released = await change(heldWriter.pane, "handback");
+					assert.equal(released.requestId, heldWriter.requestId);
+					assert.equal(released.runId, heldWriter.runId);
+					handedBack = true;
+				}
+			}
 			if (asyncBatch && parentResult) {
 				const events = readEvents();
 				const coordinator = events.find(e => e.status === "coordinator");
@@ -459,6 +645,7 @@ export default function(pi) {
 			return parentResult;
 		}, "parent Pi subagent tool result");
 		assert.equal(dispatches, 1, result.slice(0, 300));
+		if (parallelHandback) assert.ok(handedBack, "writer one must require explicit handback after writer two delivered");
 		const after = await snapshot(), events = readEvents();
 		const log = fs.readFileSync(path.join(path.dirname(socket), "herdr-server.log"), "utf8");
 		assert.equal(log.includes('method="pane.split"'), false, "an observer requested a duplicate split");
@@ -526,6 +713,7 @@ export default function(pi) {
 			assert.ok(machine?.receipt, `missing native receipt for ${workflowKey} ${runId}`);
 			assert.equal(machine.receipt.state, "settled");
 			assert.equal(machine.receipt.runId, runId);
+			if (parallelHandback && key === "api") assert.equal(machine.receipt.requestId, heldWriter?.requestId);
 			assert.equal(machine.receipt.nativeSessionId, actual.id);
 			assert.equal(machine.receipt.parentSessionId, sessions.find(e => e.pane === pane).id);
 			const cwd = path.join(root, "worktrees", path.basename(parent), "s1", key, path.basename(source));
@@ -539,10 +727,13 @@ export default function(pi) {
 			assert.equal(gitIn(cwd, "show", `HEAD:./${integrating ? `${key}.txt` : file}`), `${key}-${proof}`);
 			assert.equal(gitIn(cwd, "status", "--porcelain"), "");
 			assert.ok((asyncBatch ? output : result)?.includes(`committed ${key}`), result.slice(0, 300));
-			assert.ok(result.includes(`${workflowKey} ${runId} ${actual.id} ${branch}@${head}`), "parent must receive native evidence independent of child text");
+			const evidence = `${workflowKey} ${runId} ${actual.id} ${branch}@${head}`;
+			assert.ok(result.includes(evidence), "parent must receive native evidence independent of child text");
+			if (parallelHandback || integrating) {
+				assert.ok(result.includes(`${evidence} request=${machine.receipt.requestId}`), "parent needs the exact turn for this writer");
+			}
 			await until(() => ready(pi), "interactive child");
 			if (integrating) {
-				assert.ok(result.includes(`request=${machine.receipt.requestId}`), "parent needs the exact turn for release");
 				writers.push({ key, pi, actual, head, branch, runId, cwd, requestId: machine.receipt.requestId });
 				continue;
 			}
@@ -568,15 +759,25 @@ export default function(pi) {
 		assert.equal((await snapshot()).focused_pane_id, pane);
 		t.diagnostic(`${samples} focus/layout samples; parent clean at ${baseline[0]}`);
 		if (integrating) {
-			const manage = async (op: string, checkout: object) => {
-				await until(() => ready(owner), "parent ready for task operation");
-				operation = { op, checkout };
-				response = undefined;
-				await rpc.call("agent.prompt", { target: pane, text: `Perform the authorized ${op} check ${randomUUID()}` });
-				const text = await until(() => response, `parent Pi ${op} result`);
-				operation = undefined;
-				t.diagnostic(`${op}: ${text.slice(0, 420)}`);
-				return text;
+			const parentSession = sessions.find(e => e.pane === pane);
+			assert.ok(parentSession?.id && Number.isSafeInteger(parentSession.pid) && parentSession.pid > 0);
+			const gate = managementParent(parentSession, text, readEvents);
+			const manage = async (op: string, checkout: object, expectError = false) => {
+				await until(async () => gate.ready() && await ready(owner), "previous parent Pi settlement and interactive readiness");
+				const step = gate.begin(op, checkout, expectError);
+				operation = step;
+				const label = `${op} ${step.callId}`;
+				let acknowledged = false;
+				try {
+					await rpc.call("agent.prompt", { target: pane, text: step.prompt });
+					acknowledged = true;
+					const result = await until(step.result, `parent Pi ${label} result and settlement`);
+					t.diagnostic(`${label} settled: ${result.slice(0, 420)}`);
+					return result;
+				} catch (error) {
+					t.diagnostic(`${label}: Herdr ACK ${acknowledged ? "observed" : "unknown"}; ${step.progress()}`);
+					throw error;
+				} finally { operation = undefined; }
 			};
 			const integrationBranch = "integrate/test", baseCommit = baseline[0]!;
 			let expectedHead = baseCommit;
@@ -589,7 +790,7 @@ export default function(pi) {
 			}
 			for (const { key, head: commit, runId, requestId, pi, actual, branch, cwd } of writers) {
 				const checkout = { spec: "s1", task: key, runId, requestId, baseCommit, commit, integrationBranch, expectedHead, authorized: true };
-				const busy = await manage("release", checkout);
+				const busy = await manage("release", checkout, true);
 				assert.match(busy, /writer.*active/iu);
 				assert.match(busy, /window.*active/iu);
 				assert.ok(fs.existsSync(cwd));
@@ -602,7 +803,7 @@ export default function(pi) {
 				}, "writer process exit");
 				const view = await snapshot();
 				if (view.tabs.some(tab => tab.tab_id === pi.tab_id)) {
-					assert.match(await manage("release", checkout), /window.*active/iu);
+					assert.match(await manage("release", checkout, true), /window.*active/iu);
 					const current = await snapshot();
 					const owned = current.panes.filter((p: any) => p.tab_id === pi.tab_id) as { pane_id: string; terminal_id: string }[];
 					assert.equal(current.focused_pane_id, pane);
@@ -648,6 +849,15 @@ export default function(pi) {
 		const childPi = (await snapshot()).agents.find(a => a.agent === "pi" && a.pane_id === launch.paneId && a.tab_id === launch.tabId
 			&& a.workspace_id === owner.workspace_id && a.terminal_id === launch.terminalId && a.pane_id !== pane && a.agent_session);
 		assert.ok(childPi);
+		if (takeover) {
+			const held = await change(childPi.pane_id, "takeover");
+			assert.equal(held.state, "manual");
+			assert.equal(held.runId, runId);
+			assert.equal(held.requestId, turnId);
+			assert.equal((await control(childPi.pane_id, "handback")).ok, false);
+			assert.equal(readEvents().some(e => e.status === "notice"), false);
+			assert.deepEqual(readReceipt(), pending);
+		}
 		await rpc.call("agent.send_keys", { target: childPi.pane_id, keys: ["esc"] });
 	}
 	const result = await until(() => {
@@ -721,7 +931,7 @@ export default function(pi) {
 		const receipt = readReceipt();
 		assert.equal(receipt.requestId, turnId);
 		assert.equal(receipt.runId, runId);
-		assert.equal(receipt.state, aborted || refused ? scenario : "settled");
+		assert.equal(receipt.state, aborted ? "aborted" : refused ? "refused" : "settled");
 		assert.equal(receipt.supervisorRequestId, questionId);
 		const events = readEvents();
 		assert.deepEqual(events.filter(e => e.status === "notice"), [
@@ -732,10 +942,10 @@ export default function(pi) {
 		]);
 		assert.deepEqual(events.filter(e => e.status === "block").map(e => e.active), aborted ? [true, false] : [],
 			"only an unanswered decision at parent settlement holds Herdr blocked, until child cancellation");
-		assert.equal(automatic, scenario === "decision" ? 1 : 0);
+		assert.equal(automatic, approved ? 1 : 0);
 		if (refused || aborted) {
 			assert.equal(readResult, undefined);
-			assert.ok(result.includes(scenario), `parent must see ${scenario}`);
+			assert.ok(result.includes(receipt.state), `parent must see ${receipt.state}`);
 			assert.match(result, /do not redispatch/iu);
 			assert.ok(readEvents().some(e => e.status === "failed"));
 		} else {
@@ -747,6 +957,37 @@ export default function(pi) {
 		assert.equal(after.focused_pane_id, initial.focused_pane_id);
 		assert.ok(after.agents.some(a => a.agent === "pi" && a.pane_id !== pane && a.agent_session));
 		t.diagnostic(`${replies} supervisor replies, same run and turn ${turnId}, ${receipt.state}, child Pi retained`);
+		if (scenario === "decision-handback") {
+			const launch = JSON.parse(fs.readFileSync(path.join(runDirectory(), "launch.json"), "utf8"));
+			const target = after.agents.find(a => a.agent === "pi" && a.pane_id !== pane && a.agent_session && a.pane_id === launch.paneId
+				&& a.tab_id === launch.tabId && a.terminal_id === launch.terminalId && a.workspace_id === owner.workspace_id);
+			assert.ok(target);
+			await until(() => ready(target), "interactive decision child");
+			const prior = await control(target.pane_id, "status");
+			assert.equal(prior.runId, runId);
+			assert.equal(prior.requestId, turnId);
+			await rpc.call("agent.prompt", { target: target.pane_id, text: `Confirm ${followUp}` });
+			await until(() => fs.existsSync(reply), "retained decision child settled its interactive input");
+			const held = await control(target.pane_id, "status");
+			assert.equal(held.state, "manual");
+			assert.equal(held.runId, runId);
+			assert.notEqual(held.requestId, turnId);
+			assert.equal(deliveries.length, 0);
+			assert.equal((await change(target.pane_id, "handback")).ok, true);
+			const received = await until(() => deliveries[0], "original decision parent received the manual follow-up");
+			assert.ok(received.includes(`interactive ${followUp}`) && received.includes(held.requestId) && received.includes(held.runId));
+			assert.equal((await control(target.pane_id, "handback")).requestId, held.requestId);
+			const latest = readReceipt();
+			assert.equal(latest.state, "settled");
+			assert.equal(latest.nativeSessionId, receipt.nativeSessionId);
+			assert.equal(latest.requestId, held.requestId);
+			assert.equal(latest.runId, runId);
+			assert.deepEqual(readEvents().filter(e => e.status === "notice"), [
+				...events.filter(e => e.status === "notice"),
+				{ status: "notice", runId: held.requestId, outcome: "completed", parent: receipt.parentSessionId, receipt: latest },
+			]);
+			assert.deepEqual({ asks, replies, dispatches, deliveries: deliveries.length }, { asks: 1, replies: 1, dispatches: 1, deliveries: 1 });
+		}
 		return;
 	}
 	if (background) {
@@ -778,6 +1019,34 @@ export default function(pi) {
 		assert.deepEqual(events[0].herdrTab, { state: "launching" });
 		assert.ok(events.some(e => e.status === "running" && e.herdrTab?.state === "launching"));
 		assert.deepEqual(events.at(-1).herdrTab, { state: "attached", workspaceId: owner.workspace_id, tabId: pi.tab_id, paneId: pi.pane_id, terminalId: pi.terminal_id });
+		if (scenario === "async-handback") {
+			await until(() => parentResult?.includes(`verified ${proof}`), "original async result delivered to parent");
+			await until(() => ready(pi), "interactive async child");
+			await rpc.call("agent.prompt", { target: pi.pane_id, text: `Confirm ${followUp}` });
+			await until(() => fs.existsSync(reply), "interactive child follow-up");
+			const held = await control(pi.pane_id, "status");
+			assert.equal(held.state, "manual");
+			assert.equal(held.runId, events[0].id);
+			assert.equal((await change(pi.pane_id, "handback")).ok, true);
+			const queued = await until(() => readEvents().find(e => e.status === "handback-queued"), "native handback queued while parent busy");
+			assert.equal(queued.id, held.requestId);
+			assert.equal((await control(pi.pane_id, "handback")).requestId, held.requestId);
+			assert.equal(deliveries.length, 0);
+			firstAnswer.resolve();
+			const received = await until(() => deliveries[0], "native async handback");
+			assert.ok(received.includes(`interactive ${followUp}`) && received.includes(held.runId) && received.includes(held.requestId));
+			const order = readEvents().filter(e => e.status.startsWith("handback-") || e.status === "original-finished");
+			t.diagnostic(`busy handback: ${order.map(e => e.status).join(" ")}`);
+			assert.deepEqual(order.map(e => e.status), ["handback-queued", "original-finished", "handback-started"]);
+			assert.equal(order[2].id, held.requestId);
+			assert.equal(order[2].receipt.parentSessionId, order[2].parent);
+			assert.equal(order[2].receipt.runId, held.runId);
+			assert.equal(order[2].receipt.requestId, held.requestId);
+			assert.equal(order[2].receipt.state, "settled");
+			assert.equal(order[2].receipt.acceptanceObserved, true);
+			assert.equal(deliveries.length, 1);
+			assert.equal(dispatches, 1);
+		}
 		return;
 	}
 	assert.deepEqual(events.map(event => event.status), ["started", "completed", "result"]);
@@ -794,12 +1063,48 @@ export default function(pi) {
 	assert.notEqual(machine.receipt.nativeSessionId, machine.receipt.parentSessionId);
 	assert.equal(machine.receipt.runId, events[0].id);
 	assert.equal(machine.receipt.acceptanceObserved, true);
+	if (scenario === "handback") {
+		assert.equal((await control(pi.pane_id, "status")).state, "automatic");
+		assert.equal((await change(pi.pane_id, "takeover")).state, "manual");
+		assert.equal((await change(pi.pane_id, "handback")).state, "automatic");
+		assert.equal(deliveries.length, 0);
+	}
 	// A terminal id or idle state alone doesn't prove that the retained Pi is interactive.
 	await until(() => ready(pi), "interactive child");
 	await rpc.call("agent.prompt", { target: pi.pane_id, text: `Confirm ${followUp}` });
 	await until(() => fs.existsSync(reply), "interactive child follow-up");
 	assert.equal(fs.readFileSync(reply, "utf8"), "seen");
 	assert.deepEqual(readEvents(), events, "a new interactive turn cannot rewrite the parent's completed result");
+	if (scenario === "handback") {
+		const held = await control(pi.pane_id, "status");
+		assert.equal(held.state, "manual");
+		assert.equal(held.runId, machine.receipt.runId);
+		assert.ok(held.requestId && held.requestId !== machine.receipt.requestId);
+		const parentHeld = (await control(pane, "status")).runs.find((r: {runId: string}) => r.runId === held.runId);
+		assert.equal(parentHeld.state, "manual");
+		assert.equal(parentHeld.requestId, held.requestId);
+		assert.equal(parentHeld.requestState, "accepted", "the retained child must supersede the old settled receipt before release");
+		assert.equal(deliveries.length, 0);
+		const returned = await change(pi.pane_id, "handback");
+		assert.equal(returned.ok, true);
+		assert.equal(returned.state, "automatic");
+		assert.equal(returned.requestId, held.requestId);
+		const received = await until(() => deliveries[0], "native wake of the original parent with the new result");
+		assert.ok(received.includes(`interactive ${followUp}`) && received.includes(held.runId) && received.includes(held.requestId));
+		assert.equal((await control(pi.pane_id, "handback")).requestId, held.requestId);
+		const latest = (await control(pane, "status")).runs[0];
+		assert.equal(latest.state, "automatic");
+		assert.equal(latest.requestId, held.requestId);
+		assert.equal(latest.requestState, "settled");
+		assert.equal((await change(pi.pane_id, "takeover")).state, "manual");
+		assert.equal((await control(pane, "replace-parent")).cancelled, false);
+		const refused = await control(pi.pane_id, "handback");
+		assert.equal(refused.ok, false);
+		assert.equal(refused.state, "manual");
+		assert.equal(refused.reason, "identity");
+		assert.equal(deliveries.length, 1);
+		assert.equal(dispatches, 1);
+	}
 	const retained = await snapshot();
 	assert.equal(retained.focused_pane_id, initial.focused_pane_id);
 	assert.ok(retained.agents.some(a => a.terminal_id === pi.terminal_id && a.tab_id === pi.tab_id && a.pane_id === pi.pane_id));

@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { Type } from "typebox";
+import { registerWindowsChildControl } from "./windows-herdr-control.ts";
 import { readWindowsRecord, verifyWindowsBridge, windowsBridgePath, windowsBridgeProof, windowsBridgeSecret, windowsHerdrMarker } from "../runs/shared/windows-herdr.ts";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -25,9 +26,9 @@ interface BridgeContext {
 	hasPendingMessages(): boolean;
 	abort(): void;
 	isProjectTrusted?(): boolean;
-	sessionManager?: { getSessionId?(): string; getSessionFile?(): string | undefined };
+	sessionManager?: { getSessionId?(): string; getSessionFile?(): string | undefined; getLeafEntry?(): { message?: unknown } | null };
 	model?: { provider?: string; id?: string };
-	ui?: { notify(message: string, type?: "info" | "warning" | "error"): void };
+	ui?: { notify(message: string, type?: "info" | "warning" | "error"): void; getEditorText?(): string };
 }
 
 function gitEvidence(cwd: string): Record<string, unknown> | undefined {
@@ -107,10 +108,12 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	let nativeSessionId: string | undefined;
 	let finalAssistant: AgentMessage | undefined;
 	let activeRequestId: string | undefined;
+	let handback: { requestId: string; finish(ok: boolean): void } | undefined;
 	let resolvedSystemPrompt: string | undefined;
 	let resolvedContextPolicy: { agent: string; inheritProjectContext: boolean; inheritGlobalContext: boolean; inheritSkills: boolean } | undefined;
 	let configured = false;
 	const pending = new Map<string, PendingRequest>();
+	let control: ReturnType<typeof registerWindowsChildControl> | undefined;
 	const supervisor = new Map<string, { turnId?: string; reason: "need_decision" | "interview_request" | "progress_update"; resolve(answer: string): void; reject(error: Error): void }>();
 	let evidenceCursor = 0; let journalBytes = 0; const journal: HerdrPiFrame[] = [];
 	const send = (frame: { type: string; [key: string]: unknown }) => {
@@ -130,6 +133,7 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		parameters: Type.Object({ reason: Type.Union([Type.Literal("need_decision"), Type.Literal("interview_request"), Type.Literal("progress_update")]), message: Type.Optional(Type.String({ maxLength: 65_536 })), interview: Type.Optional(Type.Unknown()) }, { additionalProperties: false }),
 		execute: async (toolCallId, input: { reason: "need_decision" | "interview_request" | "progress_update"; message?: string; interview?: unknown }, signal) => {
 			if (input.reason !== "interview_request" && !input.message?.trim()) throw new Error("message is required for supervisor decisions and progress updates.");
+			if (control?.manual) throw new Error("Windows Pi is under manual control.");
 			if (windows && (!activeRequestId || !context || sessionId(context) !== nativeSessionId)) throw new Error("No active delegated request for this Pi session.");
 			const id = `sup_${randomBytes(16).toString("hex")}`;
 			const reason = input.reason;
@@ -158,13 +162,15 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 
 	const execute = async (requestId: string, ctx: BridgeContext) => {
 		const request = pending.get(requestId);
+		if (control?.manual) throw new Error("Windows Pi is under manual control.");
 		if (!request) throw new Error(`Unknown or already consumed bridge request '${requestId}'.`);
 		pending.delete(requestId);
 		if (sessionId(ctx) !== nativeSessionId) throw new Error("Native Pi session identity changed.");
 		if (windows && request.operation !== "prompt" && (!activeRequestId || request.turnId !== activeRequestId)) throw new Error("The delegated Windows Pi turn is no longer active.");
 		send({ type: "accepted", requestId, operation: request.operation, nativeSessionId });
 		const api = pi as { sendUserMessage(text: string, options?: { deliverAs?: "steer" | "followUp" }): void };
-		if (request.operation === "prompt") { activeRequestId = requestId; finalAssistant = undefined; api.sendUserMessage(request.text ?? ""); }
+		if (request.operation === "prompt") { activeRequestId = requestId; control?.prompt(requestId, resolvedContextPolicy?.agent); finalAssistant = undefined; api.sendUserMessage(request.text ?? ""); }
+		else if (control && !ctx.isIdle() && (request.operation === "steer" || request.operation === "follow-up")) control.queue(request.operation, request.text ?? "");
 		else if (request.operation === "steer") api.sendUserMessage(request.text ?? "", { deliverAs: "steer" });
 		else if (request.operation === "follow-up") api.sendUserMessage(request.text ?? "", { deliverAs: "followUp" });
 		else if (request.operation === "abort") ctx.abort();
@@ -178,6 +184,19 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 	pi.registerCommand("pi-subagents-bridge", { description: "Internal pane-native request dispatch", handler: (args, ctx) => execute(args.trim(), ctx as BridgeContext) });
 
 	const on = pi.on as unknown as (name: string, handler: (event: Record<string, unknown>, ctx: BridgeContext) => unknown) => void;
+	if (windows) pi.on("input", (event, ctx) => {
+		if (!control || ctx.sessionManager.getSessionId() !== nativeSessionId) return;
+		if (event.source === "interactive") {
+			finalAssistant = undefined;
+			control.take(event.text);
+			return;
+		}
+		if (control.manual) return { action: "handled" };
+		if (event.streamingBehavior) {
+			control.queue(event.streamingBehavior === "followUp" ? "follow-up" : "steer", event.text, event.images);
+			return { action: "handled" };
+		}
+	});
 	on("before_agent_start", (event) => {
 		// The remote Pi fills its append slot from the remote operator's APPEND_SYSTEM.md; it is not the child's
 		// prompt, as for local children. Cleared before event.systemPrompt renders from these options.
@@ -197,6 +216,35 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 				|| typeof launch.socket !== "string" || launch.socket !== process.env.HERDR_SOCKET_PATH || launch.marker !== windowsHerdrMarker(launch.socket)) {
 				throw new Error("Windows Pi launch does not belong to this Herdr Tab.");
 			}
+			control = registerWindowsChildControl(pi, {
+				dir: runDir, bridgeId: runId, sessionId: nativeSessionId, launch,
+				currentSession: () => sessionId(ctx), sessionFile: () => ctx.sessionManager?.getSessionFile?.(),
+				latestMessage: () => ctx.sessionManager?.getLeafEntry?.()?.message,
+				finalGit: () => gitEvidence(process.cwd()),
+				busy: () => ctx.isIdle() !== true ? "busy" : ctx.hasPendingMessages() !== false || pending.size || supervisor.size ? "queue"
+					: ctx.ui?.getEditorText?.() !== "" ? "draft" : undefined,
+				revoke: latest => {
+					pending.clear();
+					if (activeRequestId) send({ type: "manual", requestId: activeRequestId, latest, nativeSessionId });
+				},
+				active: () => activeRequestId,
+				release: async (latest, evidence) => {
+					if (!client?.writable || !activeRequestId || handback) return false;
+					const socket = client;
+					return new Promise<boolean>(resolve => {
+						const lost = () => finish(false);
+						const finish = (ok: boolean) => {
+							socket.off("close", lost);
+							handback = undefined;
+							if (ok) activeRequestId = undefined;
+							resolve(ok);
+						};
+						socket.once("close", lost);
+						handback = { requestId: latest, finish };
+						send({ type: "settled", requestId: activeRequestId, handback: latest, nativeSessionId, ...evidence, finalGit: gitEvidence(process.cwd()) });
+					});
+				},
+			});
 			// Never unlink a peer's pipe or publish before the DACL is installed.
 			await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socketPath, resolve));
 			try {
@@ -218,24 +266,37 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 		sendReady(ctx);
 	});
 	if (windows) on("turn_start", () => {
+		control?.beginTurn();
 		finalAssistant = undefined;
-		if (activeRequestId) send({ type: "event", requestId: activeRequestId, event: { type: "turn_start" }, nativeSessionId });
+		if (activeRequestId) send({ type: "event", requestId: activeRequestId, ...(control?.manual ? { latest: control.latest } : {}), event: { type: "turn_start" }, nativeSessionId });
 	});
 	on("message_end", (event) => {
 		const message = boundedMessage(event.message as AgentMessage);
-		if (message.role === "assistant") finalAssistant = message;
-		send({ type: "event", requestId: activeRequestId, event: { ...event, message }, nativeSessionId });
+		const latest = control?.message(message);
+		if (message.role === "assistant") {
+			if (latest === false) return; // Still before the newly submitted user message.
+			finalAssistant = message;
+		}
+		send({ type: "event", requestId: activeRequestId, ...(control?.manual ? { latest: control.latest, consumed: latest } : {}), event: { ...event, message }, nativeSessionId });
 	});
 	// The parent counts tools, arms per-tool timeouts and pauses its run timeout on a supervisor wait from these events.
 	// The result itself arrives as the toolResult message_end, so the end event carries no result.
 	on("tool_execution_start", (event) => send({ type: "event", requestId: activeRequestId, event: { type: "tool_execution_start", toolCallId: event.toolCallId, toolName: event.toolName, args: boundedToolArgs(event.args) }, nativeSessionId }));
 	on("tool_execution_end", (event) => send({ type: "event", requestId: activeRequestId, event: { type: "tool_execution_end", toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError }, nativeSessionId }));
 	on("agent_settled", (event, ctx) => {
-		const idle = ctx.isIdle(), pending = ctx.hasPendingMessages();
-		send({ type: "settled", requestId: activeRequestId, nativeSessionId, idle, pending, aborted: event.aborted, finalAssistant, finalGit: gitEvidence(process.cwd()) });
-		if (idle && !pending) activeRequestId = undefined;
+		const idle = ctx.isIdle(), queued = ctx.hasPendingMessages();
+		const evidence = { idle, pending: queued, aborted: event.aborted, finalAssistant };
+		const failure = control?.settle(evidence);
+		// A held Pi can report a failed turn, never release it as successful without handback.
+		if (control?.manual && (!failure || !activeRequestId)) return;
+		send({ type: "settled", requestId: activeRequestId, nativeSessionId, ...evidence,
+			...(control?.manual ? { latest: control.latest } : {}), finalGit: gitEvidence(process.cwd()) });
+		if (idle && !queued) {
+			activeRequestId = undefined;
+			if (windows) pending.clear();
+		}
 	});
-	on("session_shutdown", () => { if (!claimed) return; claimed = false; claims.delete(runDir); server.close(); client?.destroy(); if (windows) return; try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} });
+	on("session_shutdown", () => { if (!claimed) return; claimed = false; control?.dispose(); claims.delete(runDir); server.close(); client?.destroy(); if (windows) return; try { fs.rmSync(runDir, { recursive: true, force: true }); } catch {} });
 
 	const server = net.createServer((socket) => {
 		if (client && !client.destroyed) { socket.destroy(); return; }
@@ -267,9 +328,15 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 						attach();
 						continue;
 					}
+					if (windows && frame.type === "handback-ack" && handback && frame.requestId === handback.requestId) {
+						handback.finish(true);
+						continue;
+					}
 					if (frame.type === "supervisor-delivered" && typeof frame.requestId === "string") {
+						// The reply may have crossed a takeover on the wire. Only the operator
+						// can cancel the waiting tool now; even a denial must not abort this Pi.
 						const entry = supervisor.get(frame.requestId);
-						if (!entry) continue;
+						if (!entry || control?.manual) continue;
 						if (entry.reason === "progress_update") {
 							supervisor.delete(frame.requestId);
 							entry.resolve("delivered");
@@ -307,6 +374,10 @@ export default function registerHerdrPiBridge(pi: ExtensionAPI): void {
 						configured = true; send({ type: "configured", requestId: frame.requestId, nativeSessionId, agent: resolved.agent, skills: resolved.skills, model: context?.model?.provider && context.model.id ? `${context.model.provider}/${context.model.id}` : undefined, thinkingLevel: pi.getThinkingLevel?.(), tools: acknowledged }); continue;
 					}
 					if (frame.type !== "prepare" || typeof frame.requestId !== "string" || pending.has(frame.requestId) || !configured) throw new Error("Invalid, duplicate, or unconfigured bridge request.");
+					if (control && (control.manual || (!activeRequestId && frame.operation !== "prompt"))) {
+						send({ type: "prepared", requestId: frame.requestId, nativeSessionId, blocked: true });
+						continue;
+					}
 					const operation = frame.operation;
 					if (!(["prompt", "steer", "follow-up", "abort", "supervisor-reply"] as unknown[]).includes(operation)) throw new Error("Unsupported bridge operation.");
 					if (windows && operation === "supervisor-reply") throw new Error("A Windows supervisor reply must identify its delegated turn.");

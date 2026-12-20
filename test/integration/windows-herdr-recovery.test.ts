@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createEventBus } from "../support/helpers.ts";
-import { hostRecheckedPair, recoveryFixture } from "../support/windows-herdr-recovery.ts";
+import { assertRecoveryPanes, hostRecheckedPair, recoveryFixture } from "../support/windows-herdr-recovery.ts";
 import { registerSubagentRpcBridge, SUBAGENT_RPC_REQUEST_EVENT, subagentRpcReplyEvent, type SubagentRpcReplyEnvelope } from "../../src/extension/rpc.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -16,6 +18,24 @@ import { createAsyncJobTracker } from "../../src/runs/background/async-job-track
 import { buildAsyncStatusSnapshotForState } from "../../src/runs/background/async-status-snapshot.ts";
 import { closePlacedRunPanes, openPlacedRunPanes } from "../../src/runs/shared/placed-run-panes.ts";
 import type { SubagentState } from "../../src/shared/types.ts";
+
+// wA has nine prebuilt workspaces plus the parent. Only the child is new.
+for (const [workspace, initial] of [["w1", 1], ["wA", 10]] as const) {
+	const spawn = 'event="pane.spawned"\n', prompt = 'method="agent.prompt"\n';
+	const setup = spawn.repeat(initial), dispatch = setup + prompt;
+	test(`recovery panes: ${workspace} allows one new pane across all prompts, never a split`, () => {
+		assertRecoveryPanes(initial, dispatch + spawn + prompt);
+		assert.throws(() => assertRecoveryPanes(initial, dispatch), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, dispatch + spawn + prompt + spawn + 'method="pane.close"\n'), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, dispatch + 'method="pane.split"\n' + spawn), assert.AssertionError);
+	});
+
+	test(`recovery panes: ${workspace} rejects a misleading total when setup or dispatch evidence is missing`, () => {
+		assert.throws(() => assertRecoveryPanes(initial, spawn.repeat(initial - 1) + prompt + spawn + spawn), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, setup + spawn + prompt), assert.AssertionError);
+		assert.throws(() => assertRecoveryPanes(initial, setup + spawn), assert.AssertionError);
+	});
+}
 
 test("host recheck needs the final parent PID's own acknowledgement then pair after its bind", () => {
 	const bind = (pid: number) => ({ status: "host-bind", pid });
@@ -49,6 +69,29 @@ console.log('preloaded', process.env.PI_SUBAGENTS_HERDR_BRIDGE ? 'child' : 'pare
 		assert.equal(result.stdout.trim(), `preloaded ${role}`);
 		t.diagnostic(result.stdout.trim());
 	}
+});
+
+test("offline handback launcher reopens the same session only after its unread barrier is released", async t => {
+	const root = fs.mkdtempSync(path.resolve("node_modules", "psa unread 父-"));
+	t.after(() => fs.rmSync(root, { recursive: true }));
+	fs.mkdirSync(path.join(root, "bin"));
+	const fixture = recoveryFixture("offline-handback", root, root, root, randomUUID(), "check.cjs", () => [], async () => false, true)!;
+	const sessions = [...fixture.launch.matchAll(/--session-id ([a-f0-9-]+)/gu)].map(match => match[1]);
+	assert.equal(sessions.length, 2);
+	assert.equal(sessions[0], sessions[1]);
+	assert.match(fixture.launch, /if exist .*resume" .*--session-id/u);
+	const observer = path.join(root, "observer.mjs");
+	fs.writeFileSync(observer, `export default function(pi) { ${fixture.observer} }`);
+	const parsed = spawnSync(process.execPath, ["--check", observer], { encoding: "utf8" });
+	assert.equal(parsed.status, 0, parsed.stderr);
+	const signal = new Int32Array(new SharedArrayBuffer(4));
+	const worker = new Worker(path.join(root, "bin", "unread.cjs"), { workerData: signal.buffer, execArgv: [] });
+	const exited = once(worker, "exit");
+	await once(worker, "online");
+	assert.equal(Atomics.load(signal, 0), 0);
+	fs.writeFileSync(path.join(root, "resume"), "released", { flag: "wx" });
+	assert.deepEqual(await exited, [0]);
+	assert.equal(Atomics.load(signal, 0), 1);
 });
 
 function recovery(t: TestContext, ownerPid = process.pid) {
@@ -232,6 +275,55 @@ test("a parallel wake never projects two writers onto one terminal or publishes 
 	superseded.start();
 	assert.equal(superseded.sends.length, 0);
 	assert.deepEqual(superseded.snapshot(), []);
+});
+
+test("an attached runner keeps the original delivery id and cannot replay after another takeover", async t => {
+	const { open, publish, result, runtime, receipt } = recovery(t);
+	const current = { ...receipt, requestId: `manual_${"e".repeat(24)}` };
+	const control = { ...current, ok: true, state: "automatic", deliveryId: result.runId };
+	fs.writeFileSync(path.join(runtime, "receipt.json"), JSON.stringify(current));
+	fs.writeFileSync(path.join(runtime, "control.json"), JSON.stringify(control));
+	const branch: unknown[] = [], first = open(branch);
+	publish({ ...result, results: [{ ...result.results[0], nativeMachine: { ...result.results[0]!.nativeMachine, receipt: current } }] });
+	await first.watcher.deliverPendingResults();
+	assert.equal(first.sends.length, 1);
+	assert.partialDeepStrictEqual(first.sends[0], { message: { details: { runs: [{ runId: result.runId, nativeMachine: { receipt: current } }] } } });
+	first.close();
+	fs.writeFileSync(path.join(runtime, "control.json"), JSON.stringify({ ...control, state: "manual" }));
+	const held = open(branch);
+	held.start();
+	assert.equal(held.sends.length, 0, "the previous automatic release is no longer current");
+});
+
+for (const foreground of [false, "ready"] as const) test(`an attached ${foreground ? "foreground" : "background"} writer's handback only wakes the checkout coordinator`, async t => {
+	const { open, publish, batch, runtime } = parallelRecovery(t, foreground);
+	const writer = batch.results.find(child => child.workflowKey === "task-1")!;
+	const receipt = { ...writer.nativeMachine.receipt, requestId: `manual_${"c".repeat(24)}` };
+	const dir = fs.readdirSync(path.dirname(runtime)).map(name => path.join(path.dirname(runtime), name)).find(candidate =>
+		JSON.parse(fs.readFileSync(path.join(candidate, "launch.json"), "utf8")).sourceRunId === writer.runId)!;
+	fs.writeFileSync(path.join(dir, "receipt.json"), JSON.stringify(receipt));
+	const control = { ...receipt, ok: true, state: "automatic", deliveryId: writer.runId };
+	fs.writeFileSync(path.join(dir, "control.json"), JSON.stringify(control));
+	const branch: unknown[] = [], original = open(branch);
+	const released = { ...writer, nativeMachine: { ...writer.nativeMachine, receipt } };
+	// An awaited writer's copy reaching the public inbox cannot authorize a second wake.
+	const misplaced = path.join(path.dirname(batch.sessionId), `${writer.runId}.json`);
+	writeAsyncResultFile(misplaced, { ...batch, id: writer.runId, runId: writer.runId, agent: "worker", mode: "single", results: [released] });
+	publish({ ...batch, results: batch.results.map(child => child === writer ? released : child) });
+	await original.watcher.deliverPendingResults();
+	assert.equal(original.sends.length, 1);
+	assert.ok(fs.existsSync(misplaced));
+	assert.partialDeepStrictEqual(original.sends[0], { message: { details: { runs: [{ runId: batch.runId,
+		childRuns: [{ runId: batch.results[0]!.runId }, { runId: writer.runId, nativeMachine: { receipt } }] }] } } });
+	original.close();
+	const replay = open(branch);
+	replay.start();
+	assert.deepEqual(replay.sends, original.sends);
+	replay.close();
+	fs.writeFileSync(path.join(dir, "control.json"), JSON.stringify({ ...control, deliveryId: receipt.requestId }));
+	const unrelated = open(branch);
+	unrelated.start();
+	assert.equal(unrelated.sends.length, 0, "a separately indexed turn cannot substitute for a reserved writer");
 });
 
 test("a recovered parallel checkout workflow delivers one follow-up for two reverse-order Tab results", async t => {

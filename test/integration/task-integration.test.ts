@@ -9,6 +9,8 @@ import { describe, it, type TestContext } from "node:test";
 import { rareFronts } from "../../src/extension/rare-tools.ts";
 import { claimTabNotice } from "../../src/runs/background/result-delivery-ownership.ts";
 import { acquireTaskWorktree } from "../../src/runs/shared/worktree.ts";
+import { withExitedTask } from "../../src/runs/shared/task-writer-exit.ts";
+import { DIRS } from "../../src/shared/types.ts";
 import { makeMinimalCtx } from "../support/helpers.ts";
 import { isolatedHost } from "../support/task-writer.ts";
 import { installSingleExecutionHooks, makeExecutor } from "../support/single-execution-fixture.ts";
@@ -516,6 +518,49 @@ describe("native task worktree management", () => {
 		assert.match(refused.text, /evidence|launcher/iu);
 		assert.deepEqual(JSON.parse(fs.readFileSync(file("receipt.json"), "utf8")), receipt);
 		assert.equal(fs.readFileSync(item.handoffPath, "utf8"), handoff);
+		assert.equal(git(repo, "worktree", "list", "--porcelain"), inventory);
+	});
+
+	it("only the acknowledged attached handback can prove task exit; later retained turns can deliver but cannot reuse that proof", { skip: process.platform !== "win32" }, async t => {
+		const { root, repo, writer } = await fixture(t);
+		const { settle } = isolatedHost(t, root);
+		const item = await writer("api"), latest = `manual_${"a".repeat(24)}`;
+		const { receipt, file, save, launch } = await settle(item, item.writerPid, null, latest);
+		assert.equal(receipt.requestId, latest);
+		const { runId, parentSessionId } = receipt;
+		const state = { currentSessionId: parentSessionId, completionOwnerId: launch.launcherId };
+		const nativeMachine = { provider: "herdr", machineId: "local", receipt } as const;
+		const claim = () => claimTabNotice(DIRS.async, state, { runId, status: "completed", source: "foreground", nativeMachine }, parentSessionId);
+		const inspect = (requestId = latest) => withExitedTask({ ...item.checkout, ...item.grant, requestId, worktree: item.worktreePath,
+			branch: item.branch, parentSessionId, currentParent: () => ({ id: parentSessionId, file: null }) }, async proof => {
+			proof.recheck();
+			return proof.nativeSessionId;
+		});
+		const inventory = git(repo, "worktree", "list", "--porcelain");
+		assert.equal(await inspect(), receipt.nativeSessionId);
+		const proof = file("task-recovery.json");
+		fs.renameSync(proof, `${proof}.saved`);
+		const delivered = claim();
+		assert.ok(delivered, "absence of release evidence must not invalidate the handback");
+		delivered.release();
+		await assert.rejects(inspect(), /evidence/iu);
+		fs.renameSync(`${proof}.saved`, proof);
+		const automatic = JSON.parse(fs.readFileSync(file("control.json"), "utf8"));
+		for (const deliveryId of [undefined, latest]) {
+			save("control.json", { ...automatic, deliveryId });
+			assert.equal(claim(), undefined);
+			await assert.rejects(inspect(), /handback/iu, "a missing or redirected ACK cannot authorize release");
+		}
+		const next = `manual_${"b".repeat(24)}`, current = { ...receipt, requestId: next };
+		save("control.json", { ...automatic, requestId: next, deliveryId: next });
+		save("receipt.json", current);
+		assert.equal(claim(), undefined, "old handback no longer owns the notice");
+		const retained = claimTabNotice(DIRS.async, state, { runId: next, status: "completed", childRuns: [{ runId }],
+			nativeMachine: { ...nativeMachine, receipt: current } }, parentSessionId);
+		assert.ok(retained);
+		retained.release();
+		await assert.rejects(inspect(), /handback/iu);
+		await assert.rejects(inspect(next), /evidence|handback/iu);
 		assert.equal(git(repo, "worktree", "list", "--porcelain"), inventory);
 	});
 

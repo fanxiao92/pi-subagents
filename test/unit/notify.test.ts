@@ -505,6 +505,35 @@ describe("registerSubagentNotify", () => {
 		assert.match((sent[0]!.message as { content: string }).content, /2_1234567890/u);
 	});
 
+	it("requires a Windows handback to bind its own manual delivery id and original task before claiming a wake", async () => {
+		const { notifier, sent, events } = createPi("parent-file");
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const runId = "original", id = `manual_${"a".repeat(24)}`;
+		const receipt = { parentSessionId: "parent", runId, nativeSessionId: "child", requestId: id, state: "settled", acceptanceObserved: true };
+		const machine = { provider: "herdr", machineId: "local", receipt };
+		const child = { runId, success: true, nativeMachine: machine };
+		const handback = completionResult({ id, runId: id, sessionId: "parent-file", mode: "single", state: "complete", results: [child] });
+		const withReceipt = (changes: object) => [{ ...child, nativeMachine: { ...machine, receipt: { ...receipt, ...changes } } }];
+		for (const invalid of [
+			{ id: "other" }, { runId }, { id: undefined }, { runId: undefined }, { source: "foreground" }, { mode: "workflow" },
+			{ state: "failed", success: false }, { results: [{ ...child, runId: "other" }] }, { results: [{ ...child, success: false }] },
+			{ results: [] }, { results: [{ runId }] }, { results: [child, child] }, { results: withReceipt({ runId: id }) },
+			{ results: [{ ...child, nativeMachine: { ...machine, machineId: "remote" } }] },
+			{ results: withReceipt({ parentSessionId: "foreign" }) }, { results: withReceipt({ nativeSessionId: "parent" }) },
+			{ results: withReceipt({ runId: "other" }) }, { results: withReceipt({ requestId: `manual_${"b".repeat(24)}` }) },
+			{ results: withReceipt({ state: "accepted" }) }, { results: withReceipt({ acceptanceObserved: false }) },
+			...["1_a123456789", "manual_short"].map(requestId => ({ id: requestId, runId: requestId, results: withReceipt({ requestId }) })),
+		]) assert.equal(await notifier.deliver({ ...handback, ...invalid }), false, JSON.stringify(invalid));
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, handback);
+		events.emit(SUBAGENT_ASYNC_COMPLETE_EVENT, { ...handback, results: [] });
+		events.emit(SUBAGENT_FOREGROUND_COMPLETE_EVENT, handback);
+		assert.equal(sent.length, 0);
+		assert.equal(await notifier.deliver(handback), true);
+		assert.equal(await notifier.deliver(handback), true);
+		assert.equal(sent.length, 1);
+		assert.deepEqual(sent[0]!.options, { triggerTurn: true, deliverAs: "followUp" });
+	});
+
 	it("does not let a stale Tab event claim the runner's wake, even before delivery or across a session rebind", async () => {
 		const clock = createFakeClock();
 		const { notifier, sent, events } = createBatchingPi(clock);

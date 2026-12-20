@@ -64,6 +64,12 @@ public static class PipeOwner {
       # Herdr's marker is PID:Unix-nanoseconds. Reject a recycled PID.
       $start = $server.StartTime.ToUniversalTime().Ticks - 621355968000000000L
       if ($server.ProcessName -ne 'herdr' -or ($start * 100L) -gt [long]$p.markerTime) { throw 'server' }
+      if ($p.parentPid) {
+        # The original Pi must still own delivery. A later process may reuse its PID and transcript.
+        $parent = [Diagnostics.Process]::GetProcessById($p.parentPid)
+        $born = $parent.StartTime.ToUniversalTime().Ticks - 621355968000000000L
+        if ($born -gt ([long]$p.observedAt * 10000L)) { throw 'parent' }
+      }
     }
     if ($p.protect) {
       $acl = [IO.Pipes.PipeSecurity]::new()
@@ -76,7 +82,7 @@ public static class PipeOwner {
 }
 `;
 
-async function checkSecurity(params: { pipe?: string; pid?: number; control?: boolean; markerTime?: string; protect?: boolean; dirs?: string[]; files?: string[]; create?: boolean }): Promise<void> {
+async function checkSecurity(params: { pipe?: string; pid?: number; control?: boolean; markerTime?: string; parentPid?: number; observedAt?: number; protect?: boolean; dirs?: string[]; files?: string[]; create?: boolean }): Promise<void> {
 	const root = process.env.SystemRoot;
 	if (process.platform !== "win32" || !root || !/^[A-Za-z]:\\/u.test(root)) throw new Error("Windows security APIs unavailable.");
 	try {
@@ -124,8 +130,8 @@ export function windowsHerdrMarker(socket: string): string {
 	return marker;
 }
 
-export async function verifyWindowsControl(socket: string, marker: string): Promise<void> {
-	await checkSecurity({ pipe: socket, pid: Number(marker.split(":")[0]), control: true, markerTime: marker.split(":")[1] });
+export async function verifyWindowsControl(socket: string, marker: string, parent?: { pid: number; observedAt: number }): Promise<void> {
+	await checkSecurity({ pipe: socket, pid: Number(marker.split(":")[0]), control: true, markerTime: marker.split(":")[1], parentPid: parent?.pid, observedAt: parent?.observedAt });
 	if (windowsHerdrMarker(socket) !== marker) throw new Error("Herdr server was replaced.");
 }
 

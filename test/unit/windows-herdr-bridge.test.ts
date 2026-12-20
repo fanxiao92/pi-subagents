@@ -24,7 +24,9 @@ function fixture(t: TestContext, deliver: (send: (type: string, fields?: object)
 	const identity = { parentSessionId: "parent", nativeSessionId: "native", runtimeDir, runId: "bridge_run" };
 	let listener: (frame: HerdrPiFrame) => void, requestId: string, cursor = 0;
 	const deliveries: { id: string; answer: Record<string, unknown> }[] = [];
+	const handbacks: string[] = [];
 	const bridge = {
+		handbackAccepted(id: string) { handbacks.push(id); },
 		supervisorDelivered(id: string, answer: Record<string, unknown>) { deliveries.push({ id, answer }); },
 		failure: new Promise<never>(() => {}),
 		adopt(fn: typeof listener) { listener = fn; return []; },
@@ -42,7 +44,7 @@ function fixture(t: TestContext, deliver: (send: (type: string, fields?: object)
 	} as unknown as HerdrPlacedRunOwner;
 	const session = new HerdrPiSession(owner, { async close() {} }, bridge, undefined, undefined, supervisor ? { ...runtime, supervisorChannelDir: path.join(runtimeDir, "channel"), orchestratorSessionId: "parent" } : runtime);
 	t.after(() => session.dispose());
-	return { session, prompts, deliveries, receipt: () => JSON.parse(fs.readFileSync(path.join(runtimeDir, "receipt.json"), "utf8")) };
+	return { session, prompts, deliveries, handbacks, receipt: () => JSON.parse(fs.readFileSync(path.join(runtimeDir, "receipt.json"), "utf8")) };
 }
 
 test("Windows: a second task cannot create its Tab between the first shell and agent.start", { skip: process.platform !== "win32" }, async t => {
@@ -319,6 +321,32 @@ test("Windows: only a live, matching native reply reaches the waiting child, onc
 	assert.equal(prompts.length, 1);
 });
 
+test("Windows: a manual hold withdraws the question even without a new turn and fences late decisions", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, receipt, deliveries } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		ready.resolve(send);
+	});
+	const { action } = parentChannel(t, session.supervisorDir!);
+	const attempt = assert.rejects(session.prompt("task"), /unknown/u);
+	const send = await ready.promise, turnId = receipt().requestId;
+	send("supervisor-request", { ...question, requestId: "sup_pending", turnId });
+	const waiting = receipt();
+	await action({ action: "reply", replyTo: question.requestId, message: '{"decision":"deny"}' });
+	send("manual", { latest: turnId });
+	t.mock.timers.tick(150);
+	send("supervisor-answered", { requestId: question.requestId, turnId });
+	send("supervisor-request", { ...question, requestId: "sup_late", turnId });
+	assert.equal(deliveries.length, 0);
+	assert.deepEqual((await action({ action: "pending" })).details.pending, []);
+	assert.deepEqual(receipt(), waiting);
+	assert.ok(session.hasQueuedMessages());
+	await session.dispose();
+	await attempt;
+});
+
 test("Windows: a reply arriving after read-only recovery cannot continue a waiting child", async t => {
 	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
 	const ready = Promise.withResolvers<void>();
@@ -339,6 +367,31 @@ test("Windows: a reply arriving after read-only recovery cannot continue a waiti
 	assert.equal(receipt().state, "waiting");
 	await session.dispose();
 	await attempt;
+});
+
+test("Windows: a denial acknowledged before takeover cannot be replaced by a clean manual handback", async t => {
+	t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, receipt, deliveries, handbacks } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("supervisor-request", { ...question, turnId: receipt().requestId });
+		ready.resolve(send);
+	});
+	const { action } = parentChannel(t, session.supervisorDir!);
+	const attempt = assert.rejects(session.prompt("task"), /refused.*do not redispatch/u);
+	const send = await ready.promise, turnId = receipt().requestId, latest = `manual_${"c".repeat(24)}`;
+	await action({ action: "reply", replyTo: question.requestId, message: '{"decision":"deny"}' });
+	t.mock.timers.tick(100);
+	assert.equal(deliveries[0]?.answer.refused, true);
+	send("supervisor-answered", { requestId: question.requestId, turnId });
+	send("manual", { latest });
+	send("event", { latest, consumed: true, event: { type: "message_end", message: { role: "user", content: "replacement" } } });
+	send("event", { latest, event: { type: "message_end", message: assistant } });
+	send("settled", { handback: latest, idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	await attempt;
+	assert.equal(receipt().state, "refused");
+	assert.equal(receipt().supervisorRequestId, question.requestId);
+	assert.deepEqual(handbacks, []);
 });
 
 test("Windows: an acknowledged answer cannot turn pre-decision output into a delivery", async t => {
@@ -416,6 +469,55 @@ test("Windows: a second prompt cannot supersede the accepted request while a dec
 	assert.deepEqual(receipt(), first);
 	send("settled", { idle: true, pending: false, aborted: true });
 	await assert.rejects(attempt, /aborted/u);
+});
+
+test("Windows: a blocked abort and obsolete settlement cannot poison a verified manual handback", async t => {
+	const ready = Promise.withResolvers<(type: string, fields?: object) => void>();
+	const { session, prompts, receipt, handbacks } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		ready.resolve(send);
+	});
+	const attempt = session.prompt("task");
+	void attempt.catch(() => {});
+	const send = await ready.promise, old = `manual_${"a".repeat(24)}`, latest = `manual_${"b".repeat(24)}`;
+	send("manual", { latest: old });
+	send("manual", { latest });
+	// Even if a stale hold is replayed with a fresh cursor it cannot make its turn current again.
+	send("manual", { latest: old });
+	send("event", { latest: old, consumed: true, event: { type: "message_end", message: { role: "user", content: "old" } } });
+	assert.equal(receipt().requestId, latest);
+	assert.equal(receipt().state, "submitted");
+	await assert.rejects(session.abort(), /manual/u);
+	assert.equal(prompts.length, 1);
+	const end = { idle: true, pending: false, aborted: false, finalAssistant: assistant };
+	send("event", { latest, consumed: true, event: { type: "message_end", message: { role: "user", content: "latest" } } });
+	send("event", { latest, event: { type: "message_end", message: assistant } });
+	send("settled", { ...end, handback: old, aborted: true });
+	send("settled", { ...end, aborted: true });
+	send("settled", { ...end, latest });
+	assert.deepEqual(handbacks, []);
+	assert.equal(receipt().state, "accepted");
+	send("settled", { ...end, handback: latest });
+	send("settled", { ...end, handback: latest });
+	await attempt;
+	assert.equal(receipt().requestId, latest);
+	assert.equal(receipt().state, "settled");
+	assert.deepEqual(handbacks, [latest]);
+});
+
+test("Windows: a delayed automatic turn start cannot erase the manual answer before handback", async t => {
+	const latest = `manual_${"f".repeat(24)}`;
+	const { session, receipt, handbacks } = fixture(t, send => {
+		send("accepted", { operation: "prompt" });
+		send("manual", { latest });
+		send("event", { latest, consumed: true, event: { type: "message_end", message: { role: "user", content: "replacement" } } });
+		send("event", { latest, event: { type: "message_end", message: assistant } });
+		send("event", { event: { type: "turn_start" } });
+		send("settled", { handback: latest, idle: true, pending: false, aborted: false, finalAssistant: assistant });
+	});
+	await session.prompt("task");
+	assert.equal(receipt().state, "settled");
+	assert.deepEqual(handbacks, [latest]);
 });
 
 test("Windows: a denied read-only abort cannot invalidate the original accepted turn", async t => {

@@ -81,6 +81,11 @@ function readEvidence(task: TaskWriter) {
 		|| !isDeepStrictEqual(recovery, { version: 1, digest: taskRecoveryDigest(identity, machine, receipt, git, launch) })) {
 		throw new ExitBlocker("Missing evidence or changed request, commit, session or recovery transcript; preserved.");
 	}
+	// Only the attached writer can seal a manual turn for this checkout. Its ACK
+	// routes delivery through the original task, never a retained child's new inbox id.
+	if (task.requestId.startsWith("manual_") && control?.deliveryId !== task.runId) {
+		throw new ExitBlocker("Missing or changed task handback acknowledgement; preserved.");
+	}
 	return { machine, parent: machine.windowsParent, identity, sessionFile, writerPid, runnerPid, digest: stableJsonDigest({ record, launch, manifest, receipt, recovery, control }) };
 }
 

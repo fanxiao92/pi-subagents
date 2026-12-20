@@ -19,6 +19,7 @@ import { SUBAGENT_ASYNC_COMPLETE_EVENT, SUBAGENT_FOREGROUND_COMPLETE_EVENT, SUBA
 import { safeTerminalText } from "../../shared/display-text.ts";
 import { COMPLETION_ACTION, type ParentWake } from "../../shared/parent-wake.ts";
 import { resolveSubagentResultStatus } from "../../intercom/result-intercom.ts";
+import { isHerdrManualRequestId } from "../shared/herdr-pi-protocol.ts";
 import { isUnexplainedProcessSignal } from "../shared/process-signal.ts";
 import { capSummaryOutputs } from "../shared/single-output.ts";
 import { formatParallelHandoffLines, parseKeptBranchLines, readKeptBranches, type KeptBranch } from "../shared/kept-branch-text.ts";
@@ -649,6 +650,16 @@ function tabReceipt(run: NotifyRunDetails) {
 		? run.childRuns.find(child => child?.nativeMachine?.receipt)?.nativeMachine?.receipt : undefined);
 }
 
+// The retained child keeps the task id in the receipt. Only a separately published
+// handback is addressed by request; attached runners and coordinators keep their id.
+function matchesTabNotice(run: NotifyRunDetails, parentId: string | undefined): boolean {
+	const receipt = tabReceipt(run);
+	if (!receipt || !parentId || receipt.parentSessionId !== parentId || !run.runId) return false;
+	if (isHerdrManualRequestId(run.runId)) return !run.workflowRunId && receipt.requestId === run.runId
+		&& run.childRuns?.length === 1 && run.childRuns[0]?.runId === receipt.runId;
+	return (run.workflowRunId ?? receipt.runId) === run.runId;
+}
+
 function notifyRunDetails({ resultPreview: _preview, childOutputs, ...run }: SubagentNotifyDetails): NotifyRunDetails {
 	return {
 		...run,
@@ -928,8 +939,7 @@ export default function registerSubagentNotify(
 		tabClaims.clear();
 	};
 	const rememberTab = (run: NotifyRunDetails) => {
-		const receipt = tabReceipt(run);
-		if (!receipt || receipt.parentSessionId !== boundSessionId || !run.runId || (run.workflowRunId ?? receipt.runId) !== run.runId) return;
+		if (!run?.runId || !matchesTabNotice(run, boundSessionId)) return;
 		tabNotices.add(run.runId);
 		// A transcript alone only dedupes. A successful, leased delivery can also restore status.
 		const claim = tabClaims.get(run.runId), jobs = claim?.observations;
@@ -1032,8 +1042,8 @@ export default function registerSubagentNotify(
 			traceNotification("intercom_delivered", result);
 			return Promise.resolve(true);
 		}
-		// Only the runner publishes a Windows Tab's final result. Retries within that run
-		// are not separate delegations, even if observers report a different state.
+		// Retries share the runner or coordinator's delivery id. A later verified
+		// manual handback is indexed separately from the original task.
 		const hasReceipt = result.results?.some(child => child?.nativeMachine?.receipt);
 		const runId = result.id ?? result.runId;
 		if (hasReceipt && runId && tabNotices.has(runId)) return Promise.resolve(true);
@@ -1064,7 +1074,9 @@ export default function registerSubagentNotify(
 			resolve,
 		};
 		if (notificationDebug.enabled) item.trace = traceIdentity(result);
-		if (details.source === "foreground") {
+		// A later manual turn invalidates its pending notice. Keep that notice apart
+		// from unrelated work without splitting a coordinator's own child results.
+		if (details.source === "foreground" || result.results?.some(child => isHerdrManualRequestId(child?.nativeMachine?.receipt?.requestId))) {
 			emit([item]);
 			return completion;
 		}
@@ -1087,9 +1099,8 @@ export default function registerSubagentNotify(
 			// A fork can have the same history but never owns the original Tab's result.
 			const runs = message.details?.runs;
 			if (Array.isArray(runs) && runs.some(run => {
-				const receipt = tabReceipt(run);
-				if (!receipt) return false;
-				if (receipt.parentSessionId !== sessionId || !run.runId || (run.workflowRunId ?? receipt.runId) !== run.runId || tabNotices.has(run.runId)) return true;
+				if (!tabReceipt(run)) return isHerdrManualRequestId(run?.runId);
+				if (!run.runId || !matchesTabNotice(run, sessionId) || tabNotices.has(run.runId)) return true;
 				return !claimTab(run);
 			})) continue;
 			const tracked = !pi.isHeld();
@@ -1187,6 +1198,8 @@ export default function registerSubagentNotify(
 	});
 	const unsubscribeForeground = pi.events.on(SUBAGENT_FOREGROUND_COMPLETE_EVENT, (data) => {
 		const result = data as CompletionNotification;
+		// Even after a foreground delegation, a retained Pi delivers only via the watcher.
+		if (isHerdrManualRequestId(result.id) || isHerdrManualRequestId(result.runId)) return;
 		if (result.results?.[0]?.nativeMachine?.receipt) {
 			// Detached foreground events address a child (run:index). Check that address before
 			// using the single Tab's run ID for the same receipt checks and follow-up as async.

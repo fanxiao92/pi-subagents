@@ -1865,7 +1865,10 @@ export interface HerdrLocalMachineReference {
 	id: "local";
 	socket: string;
 	/** Private launch proof captured in the parent, including for a detached runner. */
-	windowsParent?: { marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null };
+	windowsParent?: {
+		marker: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; sessionId: string; sessionFile: string | null;
+		delivery?: { pid: number; observedAt: number; completionOwnerId: string; resultsDir: string };
+	};
 	/** Parallel writer: the bridge must observe the reserved branch at this base before receiving a prompt. */
 	taskCheckout?: { branch: string; baseCommit: string; grant?: { writerId: string; checkoutId: string; spec: string; task: string } };
 	session?: string;
