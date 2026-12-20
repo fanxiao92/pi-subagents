@@ -14,6 +14,12 @@ import { SUBAGENT_CHILD_ENV } from "../../src/runs/shared/child-runtime-config.t
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
+const CHECKOUT_SAMPLES = {
+	prepare: { spec: "s1", integrationBranch: "integrate/s1", baseCommit: "a".repeat(40), authorized: false },
+	release: { spec: "s1", task: "api", runId: "child", baseCommit: "a".repeat(40), commit: "b".repeat(40),
+		integrationBranch: "integrate/s1", expectedHead: "a".repeat(40), requestId: "reviewed-turn", authorized: false },
+};
+
 // One valid value per management/control field the model passes inside options.
 const OPTION_SAMPLES: Record<string, unknown> = {
 	extensionBindings: { "pkg/1": {} }, capabilities: true, search: "review", name: "nightly", dir: "/tmp/run", handoffPath: "handoff.json",
@@ -25,6 +31,8 @@ const OPTION_SAMPLES: Record<string, unknown> = {
 	mission: false, missionUpdate: {}, missionStatus: "open", missionScope: "project", runMode: "single", runStatus: "running",
 	summary: "done", config: { name: "reviewer" }, globalConcurrencyLimit: 2, maxSubagentSpawnsPerRun: 3,
 	preflight: { version: 1, lanes: [] }, reuseFrom: "run-1", chatProgress: "off", baseRef: "main", lane: { version: 1, key: "lane-a" },
+	taskWorktrees: { spec: "s1", baseCommit: "a".repeat(40), keys: ["api", "ui"] },
+	checkout: CHECKOUT_SAMPLES.release,
 	context: "fresh", timeoutMs: 1000, checkpointBeforeDeadlineMs: 100, toolTimeoutMs: 100, toolBudget: { hard: 3 },
 	usageBudget: { tokens: { hard: 10 } }, agentScope: "user", machine: "box", artifacts: false, includeProgress: true,
 	share: false, sessionDir: "/tmp/sessions", control: { enabled: false }, outputMode: "file-only", skill: "review",
@@ -39,11 +47,26 @@ describe("subagent tool options", () => {
 		assert.deepEqual(flattenSubagentToolOptions({ agent: "worker", task: "scan" }), { agent: "worker", task: "scan" });
 	});
 
+	for (const [op, checkout] of Object.entries(CHECKOUT_SAMPLES)) {
+		it(`validates and lowers the ${op} checkout without accepting a caller-selected path`, () => {
+			const action = `worktree.${op}`;
+			assert.deepEqual(flattenSubagentToolOptions({ action, options: { checkout } }), { action, checkout });
+			assert.throws(() => flattenSubagentToolOptions({ action, options: { checkout: { ...checkout, path: "/other" } } }), /options\.checkout/);
+		});
+	}
+
 	it("keeps top-level management fields and aliases, and rejects a field given in both places with different values", () => {
 		const flat = { action: "status", runId: "r1", view: "transcript", lines: 5, isolation: "worktree", maxRuntimeMs: 1000 };
 		assert.deepEqual(flattenSubagentToolOptions(flat), flat);
 		assert.deepEqual(flattenSubagentToolOptions({ action: "status", view: "fleet", options: { view: "fleet", lines: 5 } }), { action: "status", view: "fleet", lines: 5 });
 		assert.throws(() => flattenSubagentToolOptions({ action: "status", view: "fleet", lines: 5, options: { view: "transcript", lines: 6 } }), { message: "subagent: 'view', 'lines' given both at the top level and in options with different values; give each once." });
+	});
+
+	it("requires a pinned base and never accepts caller-supplied checkout paths or run IDs", () => {
+		const plan = { spec: "s1", baseCommit: "a".repeat(40), keys: ["api", "ui"] };
+		for (const override of [{ baseCommit: "HEAD" }, { keys: [] }, { cwd: "other" }, { runId: "other" }]) {
+			assert.throws(() => flattenSubagentToolOptions({ options: { taskWorktrees: { ...plan, ...override } } }), /options\.taskWorktrees/);
+		}
 	});
 
 	it("takes requireLauncher only from options, so the tool schema the model sees does not change", () => {
@@ -131,6 +154,12 @@ describe("registered subagent tools with options", () => {
 			await assert.rejects(call("fanout:subagent_status", { view: "fleet" }), /Child-safe subagent fleet view is unavailable/);
 			await assert.rejects(call("subagent_status", { id: "missing-run", view: "transcript", lines: 5 }), /Transcript target: run missing-run/);
 			assert.throws(() => validateToolArguments(tools["parent:subagent_steer"], { type: "toolCall", id: "steer", name: "subagent_steer", arguments: { id: "missing-run", message: "focus", mode: "plan" } }), /mode: must be equal to one of the allowed values/);
+			for (const [op, checkout] of Object.entries(${JSON.stringify(CHECKOUT_SAMPLES)})) {
+				const params = { op, checkout };
+				assert.deepEqual(validateToolArguments(tools["parent:subagent_worktree"], { type: "toolCall", id: op, name: "subagent_worktree", arguments: params }), params);
+				await assert.rejects(call("subagent_worktree", params), /authorization/);
+			}
+			assert.equal(tools["fanout:subagent_worktree"], undefined);
 			assert.match(text(await call("subagent_schedule", { op: "create", file: "./flow.js", every: "1h", name: "nightly" })), /Trigger: every 1h/);
 			assert.match(text(await call("subagent_workflow", { validate: true, script: "return 1;" })), /"ok":true/);
 			await assert.rejects(call("subagent_workflow", { file: "./flow.js", script: "return 1;" }), /subagent_workflow: pass one of script, file or name/);

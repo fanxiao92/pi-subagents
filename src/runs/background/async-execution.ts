@@ -277,6 +277,7 @@ interface AsyncChainParams {
 }
 
 interface AsyncSingleParams {
+	windowsHerdr?: import("../../shared/types.ts").HerdrLocalMachineReference;
 	/** Originating executor invocation, distinct from the async run id. */
 	toolCallId?: string;
 	agent: string;
@@ -1949,7 +1950,7 @@ export function executeAsyncSingle(
 	}
 	const runnerCwd = resolveChildCwd(ctx.cwd, cwd);
 	const requestedMachine = params.machine ?? agentConfig.machine;
-	const machineUnsupported = formatHerdrMachineRunnerUnsupported({ machine: requestedMachine, agentName: agentConfig.name, runnerType: agentConfig.runner?.type, adapter: agentConfig.runner?.type === "external-cli" ? agentConfig.runner.adapter : undefined, worktree: params.worktree });
+	const machineUnsupported = formatHerdrMachineRunnerUnsupported({ machine: requestedMachine, windowsHerdr: params.windowsHerdr, agentName: agentConfig.name, runnerType: agentConfig.runner?.type, adapter: agentConfig.runner?.type === "external-cli" ? agentConfig.runner.adapter : undefined, worktree: params.worktree });
 	if (machineUnsupported) return formatAsyncStartError("single", machineUnsupported);
 	// Refuse before the runner starts; the placed launch would refuse only after the run exists. A pane on this
 	// machine ("local") restores the transcript from the session file; a pane elsewhere cannot reach it.
@@ -1973,7 +1974,7 @@ export function executeAsyncSingle(
 	let machineEnv: Record<string, string> | undefined;
 	if (requestedMachine) {
 		try {
-			const placement = resolveMachinePlacement({ machine: requestedMachine, cwd: runnerCwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } });
+			const placement = resolveMachinePlacement({ machine: requestedMachine, windowsHerdr: params.windowsHerdr, cwd: runnerCwd, stepCwd: params.machineCwd, runner: { agentName: agentConfig.name, runnerType: agentConfig.runner?.type, worktree: params.worktree } });
 			machine = placement.machine;
 			machineEnv = placement.env;
 		} catch (error) {
@@ -2395,6 +2396,7 @@ export function executeAsyncSingle(
 				...(initialCompletionOwnerId ? { completionOwnerId: initialCompletionOwnerId } : {}),
 				completionOwnerProcess,
 				mode: "single",
+				...(params.windowsHerdr ? { herdrTab: { state: "launching" as const }, herdrParentSessionId: params.windowsHerdr.windowsParent?.sessionId } : {}),
 				...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
 				state: "running",
 				startedAt: initialStatusAt,
@@ -2473,6 +2475,7 @@ export function executeAsyncSingle(
 			sessionId: ctx.currentSessionId,
 			completionOwnerId: ctx.completionOwnerId ?? currentCompletionOwnerId(),
 			mode: "single",
+			...(params.windowsHerdr ? { herdrTab: { state: "launching" as const } } : {}),
 			...(params.toolCallId ? { toolCallId: params.toolCallId } : {}),
 			agent,
 			description: agentRunDescription(agent, agentConfig, params.label),

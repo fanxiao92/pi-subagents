@@ -339,6 +339,27 @@ for (const mode of ["foreground", "background"] as const) {
 }
 
 for (const mode of ["foreground", "background"] as const) {
+	it(`${mode}: preserves the Windows supervisor refusal instead of the provider's generic abort`, async () => {
+		let emit: Parameters<ChildSession["subscribe"]>[0];
+		const receipt = { parentSessionId: "parent", runId: "run", requestId: "1_0123456789", nativeSessionId: "child", state: "refused" as const, acceptanceObserved: true };
+		const session: ChildSession = {
+			subscribe(listener) { emit = listener; return () => {}; },
+			async prompt() {
+				emit({ type: "message_end", message: { ...fauxAssistantMessage(""), stopReason: "aborted", errorMessage: "This operation was aborted" } });
+				throw new Error("Windows Pi request 1_0123456789: refused. Check the existing Tab; do not redispatch.");
+			},
+			async steer() {}, async followUp() {}, async abort() {}, async dispose() {},
+			machineEvidence: { provider: "herdr", machineId: "local", receipt }, messages: [], sessionId: "child", modelId: "mock/model",
+		};
+		const factory: ChildSessionFactory = { create: async () => session, async dispose() {} };
+		const result = mode === "foreground"
+			? await runSync(process.cwd(), makeAgentConfigs(["worker"]), "worker", "Study", { childSessionFactory: factory })
+			: await runChildSession({ factory, launch, prompt: "Study", appendChildEvent() {}, writeOutputLine() {} });
+		assert.equal(result.exitCode, 1);
+		assert.match(result.error ?? "", /1_0123456789: refused.*do not redispatch/u);
+		assert.equal(result.nativeMachine?.receipt?.state, "refused");
+	});
+
 	it(`${mode}: reports a provider stop with its reply text`, { timeout: 10_000 }, async () => {
 		let listener: Parameters<ChildSession["subscribe"]>[0] = () => {};
 		const messages: ChildSession["messages"] = [];

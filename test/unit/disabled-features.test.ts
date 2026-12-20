@@ -22,7 +22,7 @@ const GROUPS: Array<{ name: string; config: ExtensionConfig; setting: string; pa
 		["watchdog", ["scope", "target", "thinking"], ["watchdog.status", "watchdog.check", "watchdog.configure", "watchdog.recommend-model"]],
 		["panes", ["focus"], ["inspector.open", "inspector.command", "inspector.status", "inspector.close", "project.open", "project.status", "project.close"]],
 		["missions", ["mission", "missionUpdate", "missionStatus", "missionScope", "missionId", "runMode", "runStatus", "summary"], ["mission.create", "mission.list", "mission.show", "mission.update", "mission.resolve-decision", "mission.attach-run", "mission.close"]],
-		["lane-management", ["handoffPath", "laneId", "merge", "supersession", "repo", "planId"], ["lane.status", "lane.recordMerge", "lane.recordSupersession", "worktree.discard", "worktree.cleanup"]],
+		["lane-management", ["handoffPath", "laneId", "merge", "supersession", "repo", "planId", "checkout"], ["lane.status", "lane.recordMerge", "lane.recordSupersession", "worktree.discard", "worktree.cleanup", "worktree.prepare", "worktree.integrate", "worktree.release"]],
 		["spawn-budget-grants", ["additional"], ["grant-spawn-budget"]],
 		["preflight", ["preflight"], []],
 		["lane-metadata", ["lane"], []],
@@ -158,6 +158,9 @@ describe("disabled feature discovery", () => {
 		assert.equal(result.isError, true);
 		assert.match(resultText(result), /Did you mean status\?.*Valid: .*doctor/);
 		assert.doesNotMatch(resultText(result), /watchdog\.|schedule\./);
+		assert.match(resultText(result), /worktree\.prepare/);
+		const hidden = await createExecutor({ disabledFeatures: ["lane-management"] }).executePublic("unknown-action", { action: "statsu" }, new AbortController().signal, undefined, ctx());
+		assert.doesNotMatch(resultText(hidden), /worktree\.|lane\./);
 	});
 
 	it("prepends a disabled-feature notice to the tool reference guide", async () => {
@@ -197,7 +200,7 @@ describe("disabled feature discovery", () => {
 	});
 
 	it("keeps every guide section within the 8,000-char guide cap when every feature is disabled", async () => {
-		const executor = createExecutor({ disabledFeatures: Object.keys(SUBAGENT_FEATURES) as SubagentFeature[], scheduledRuns: { enabled: false } });
+		const executor = createExecutor(ALL_DISABLED);
 		const read = async (topic: string) => resultText(await executor.executePublic("guide", { action: "guide", topic }, new AbortController().signal, undefined, ctx()));
 		let checked = 0;
 		for (const topic of SUBAGENT_GUIDE_TOPICS) {

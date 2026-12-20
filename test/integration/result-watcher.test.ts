@@ -325,6 +325,145 @@ describe("result watcher", () => {
 		}
 	});
 
+	it("keeps a Windows result for the exact parent Pi even when a different UUID owns the same file", async () => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-tab-"));
+		const state = createState();
+		state.currentSessionId = "parent-file";
+		state.supervisorOwnerSessionId = "different";
+		const events: string[] = [];
+		const watcher = createResultWatcher({ events: { on: () => () => {}, emit(name) { events.push(name); } } }, state, resultsDir, 60_000);
+		try {
+			const resultPath = path.join(resultsDir, "tab-run.json");
+			const receipt = { parentSessionId: "original", runId: "tab-run", nativeSessionId: "child", requestId: "1_a123456789", state: "settled", acceptanceObserved: true };
+			writeIndexedResult(resultPath, { id: receipt.runId, sessionId: state.currentSessionId, state: "complete", success: true,
+				results: [{ agent: "reviewer", success: true, nativeMachine: { provider: "herdr", machineId: "local", receipt } }] });
+			await watcher.deliverPendingResults();
+			assert.deepEqual(events, []);
+			assert.ok(fs.existsSync(resultPath));
+			assert.equal(watcher.hasPendingResults(), false);
+			state.supervisorOwnerSessionId = "original";
+			watcher.transitionResultDelivery();
+			assert.equal(watcher.hasPendingResults(), true);
+			await watcher.deliverPendingResults();
+			assert.deepEqual(events, [SUBAGENT_ASYNC_COMPLETE_EVENT]);
+			assert.equal(fs.existsSync(resultPath), false);
+		} finally {
+			watcher.stopResultWatcher();
+			fs.rmSync(resultsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("delivers each indexed Windows handback once after the original result, with the original task receipt", async () => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-handback-"));
+		const state = createState();
+		state.currentSessionId = "parent-file";
+		state.supervisorOwnerSessionId = "parent";
+		const sent: Array<{ message: unknown; options: unknown }> = [];
+		const observed: string[] = [];
+		const pi = {
+			events: { on: () => () => {}, emit(name: string, data: unknown) {
+				if (name === SUBAGENT_ASYNC_COMPLETE_EVENT) observed.push((data as { id: string }).id);
+			} },
+			isHeld: () => false,
+			sendMessage(message: unknown, options: unknown) { sent.push({ message, options }); return false; },
+		};
+		const notifier = registerSubagentNotify(pi, state, { batchConfig: { enabled: false } });
+		notifier.bindSession({ getSessionId: () => "parent" });
+		const watcher = createResultWatcher(pi, state, resultsDir, 60_000, { notifier });
+		const runId = "tab-original", first = "1_a123456789", next = `manual_${"a".repeat(24)}`, last = `manual_${"b".repeat(24)}`;
+		const publish = (requestId: string) => {
+			const id = requestId === first ? runId : requestId;
+			const receipt = { parentSessionId: "parent", runId, nativeSessionId: "child", requestId, state: "settled", acceptanceObserved: true };
+			const nativeMachine = { provider: "herdr", machineId: "local", receipt };
+			writeIndexedResult(path.join(resultsDir, `${id}.json`), { id, runId: id, sessionId: state.currentSessionId,
+				mode: "single", agent: "worker", state: "complete", success: true, exitCode: 0, summary: `answer ${requestId}`,
+				results: [{ runId, agent: "worker", output: `answer ${requestId}`, outputState: "present", success: true, nativeMachine }] });
+		};
+		try {
+			publish(first);
+			await watcher.deliverPendingResults();
+			assert.deepEqual(observed, [runId]);
+			publish(next);
+			state.supervisorOwnerSessionId = "replacement";
+			assert.equal(watcher.hasPendingResults(), false);
+			await watcher.deliverPendingResults();
+			assert.equal(sent.length, 1);
+			assert.ok(fs.existsSync(path.join(resultsDir, `${next}.json`)));
+			state.supervisorOwnerSessionId = "parent";
+			assert.equal(watcher.hasPendingResults(), true, "the original owner must see the new handback, not a foreign run");
+			await watcher.deliverPendingResults();
+			publish(first);
+			publish(next);
+			publish(last);
+			await watcher.deliverPendingResults();
+			assert.deepEqual(observed, [runId, next, last]);
+			assert.equal(sent.length, 3);
+			for (const [i, requestId] of [first, next, last].entries()) {
+				const { message, options } = sent[i]!;
+				assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+				assert.partialDeepStrictEqual(message, { customType: "subagent-notify", details: { runs: [{
+					runId: i ? requestId : runId, nativeMachine: { receipt: { runId, requestId, parentSessionId: "parent", nativeSessionId: "child" } },
+				}] } });
+				assert.ok((message as { content: string }).content.includes(`answer ${requestId}`));
+			}
+			assert.equal(watcher.hasPendingResults(), false);
+		} finally {
+			watcher.stopResultWatcher();
+			notifier.dispose();
+			fs.rmSync(resultsDir, { recursive: true, force: true });
+		}
+	});
+
+	it("requires each reopened manual handback to prove its own former manager exited", async t => {
+		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-reopened-handback-"));
+		const state = createState(), sessionId = "reopen-file", parent = "original-pi", runId = "original-task";
+		state.currentSessionId = sessionId;
+		state.supervisorOwnerSessionId = parent;
+		const sent: string[] = [];
+		const watcher = createResultWatcher({ events: { on: () => () => {}, emit() {} } }, state, resultsDir, 60_000, {
+			deliverIntercomResults: false, ownership: createResultDeliveryOwnership(state),
+			notifier: { async deliver(result) { sent.push(result.id!); return true; } },
+		});
+		t.after(() => { watcher.stopResultWatcher(); fs.rmSync(resultsDir, { recursive: true, force: true }); });
+		const exited = spawnSync(process.execPath, ["--version"]);
+		assert.equal(exited.status, 0);
+		const proof = { pid: exited.pid };
+		const publish = (digit: string, fields: Record<string, unknown>) => {
+			const id = `manual_${digit.repeat(24)}`;
+			const receipt = { parentSessionId: parent, nativeSessionId: "child", runId, requestId: id, state: "settled", acceptanceObserved: true };
+			writeAsyncResultFile(path.join(resultsDir, `${id}.json`), { id, runId: id, sessionId, completionOwnerId: "old-handback-owner",
+				mode: "single", state: "complete", success: true, summary: `answer ${digit}`, ...fields,
+				results: [{ runId, agent: "worker", success: true, output: `answer ${digit}`, nativeMachine: { provider: "herdr", machineId: "local", receipt } }] });
+			return id;
+		};
+		const valid = publish("a", { completionOwnerProcess: proof });
+		state.supervisorOwnerSessionId = "different-pi";
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [], "even a matching file is not the original Pi");
+		state.supervisorOwnerSessionId = parent;
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [valid]);
+		// A normal job from the same manager can warm the exit cache independently of handback.
+		writeAsyncResultFile(path.join(resultsDir, `${runId}.json`), { id: runId, sessionId, completionOwnerId: "old-handback-owner",
+			completionOwnerProcess: proof, success: true, summary: "original job" });
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [valid, runId]);
+		recordSessionReplacement(sessionId, "inherited-handback-file");
+		const retained = [
+			publish("b", { pid: exited.pid }),
+			publish("c", { completionOwnerProcess: { pid: process.pid } }),
+			publish("d", { completionOwnerProcess: { pid: 0 } }),
+			publish("e", { completionOwnerProcess: proof, sessionId: "unrelated-file" }),
+			publish("f", { completionOwnerProcess: proof, sessionId: "inherited-handback-file" }),
+			publish("0", { completionOwnerId: "owning-session" }),
+			publish("1", { completionOwnerId: "", completionOwnerProcess: proof }),
+		];
+		await watcher.deliverPendingResults();
+		assert.deepEqual(sent, [valid, runId], "no borrowed proof, live owner, invalid PID, unbound manager or other session");
+		assert.equal(watcher.hasPendingResults(), false);
+		for (const id of retained) assert.ok(fs.existsSync(path.join(resultsDir, `${id}.json`)), id);
+	});
+
 	it("delivers a result once when the Pi process that launched it has exited, and keeps one from a live Pi", async () => {
 		const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-result-watcher-dead-owner-"));
 		try {

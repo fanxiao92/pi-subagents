@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { runSetupCommand, type SetupCommandOptions, type SetupCommandResult } from "./worktree-setup-command.ts";
+import { withRepositoryWorktreeLock } from "./worktree-lock.ts";
+import { encodeIndexSegment } from "../background/index-segment.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -274,7 +276,7 @@ function runGit(cwd: string, args: string[], env?: NodeJS.ProcessEnv): GitResult
 	};
 }
 
-function runGitChecked(cwd: string, args: string[]): string {
+export function runGitChecked(cwd: string, args: string[]): string {
 	const result = runGit(cwd, args);
 	if (result.status !== 0) {
 		const command = `git -C ${cwd} ${args.join(" ")}`;
@@ -352,14 +354,15 @@ export function validateWorktreePatchRepresentsCurrentWorktree(worktreePath: str
 	return undefined;
 }
 
-async function probeWorktreeSource(tx: Pick<SetupTransaction, "git" | "gitChecked">, cwd: string): Promise<string> {
+async function probeWorktreeSource(tx: Pick<SetupTransaction, "git" | "gitChecked">, cwd: string, strictSource = false): Promise<string> {
 	const repoCheck = await tx.git(cwd, ["rev-parse", "--is-inside-work-tree"], [0, 128]);
 	if (repoCheck.status !== 0 || repoCheck.stdout.trim() !== "true") throw new Error("worktree isolation requires a git repository");
 	const toplevel = (await tx.gitChecked(cwd, ["rev-parse", "--show-toplevel"])).trim();
 
 	// pi-subagents writes durable runtime state under .pi/subagents/ by default;
 	// that state must not make managed isolation unusable for later runs.
-	const status = await tx.gitChecked(toplevel, ["status", "--porcelain", "--", `:!${PROJECT_SUBAGENTS_RELATIVE_DIR}`]);
+	const flags = strictSource ? ["--untracked-files=all", "--ignore-submodules=none"] : [];
+	const status = await tx.gitChecked(toplevel, ["status", "--porcelain", ...flags, "--", `:!${PROJECT_SUBAGENTS_RELATIVE_DIR}`]);
 	const changes = status.split("\n").filter((line) => line.trim().length > 0);
 	if (changes.length > 0) {
 		const shown = changes.slice(0, 10).map((line) => `  ${line}`);
@@ -382,8 +385,8 @@ export async function preflightWorktreeSource(cwd: string, options: Pick<SetupCo
 	await probeWorktreeSource({ git, gitChecked: async (cwd, args) => (await git(cwd, args)).stdout }, cwd);
 }
 
-async function resolveRepoState(tx: SetupTransaction, cwd: string, requestedBaseRef: string | undefined): Promise<RepoState> {
-	const toplevel = await probeWorktreeSource(tx, cwd);
+async function resolveRepoState(tx: SetupTransaction, cwd: string, requestedBaseRef: string | undefined, strictSource = false): Promise<RepoState> {
+	const toplevel = await probeWorktreeSource(tx, cwd, strictSource);
 	const rawPrefix = (await tx.gitChecked(cwd, ["rev-parse", "--show-prefix"])).trim();
 	const cwdRelative = rawPrefix ? path.normalize(rawPrefix.replace(/[\\/]+$/, "")) : "";
 
@@ -687,13 +690,13 @@ function buildNativeProjectPath(dedicatedRoot: string, repoRoot: string): string
 }
 
 /**
- * Creates the project folder (parents included) so `git worktree add` can create
+ * Creates the parent folder (ancestors included) so `git worktree add` can create
  * the leaf inside it. Must only run after `assertSafeWorktreeLocation` accepted
  * the planned leaf — an unsafe base must never be materialized on disk.
  */
-function ensureProjectWorktreeDir(dedicatedRoot: string, repoRoot: string): void {
+function ensureWorktreeParent(dedicatedRoot: string, worktreePath: string): void {
 	try {
-		fs.mkdirSync(buildNativeProjectPath(dedicatedRoot, repoRoot), { recursive: true });
+		fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(`failed to create worktree base directory ${dedicatedRoot}: ${message}`);
@@ -950,6 +953,14 @@ async function createNativeWorktree(
 ): Promise<WorktreeInfo> {
 	const naming = buildWorktreeNaming({ runId, index, agent, label: labels?.[index], task: tasks?.[index], branchPrefix });
 	const worktreePath = buildNativeWorktreePath(dedicatedRoot, toplevel, runId, index);
+	const worktree = await addNativeWorktree(tx, toplevel, index, baseCommit, dedicatedRoot, naming, worktreePath);
+	return finalizeCreatedWorktree(tx, toplevel, cwdRelative, runId, baseCommit, setupHook, agent, worktree);
+}
+
+async function addNativeWorktree(
+	tx: SetupTransaction, toplevel: string, index: number, baseCommit: string,
+	dedicatedRoot: string, naming: WorktreeNaming, worktreePath: string,
+): Promise<WorktreeInfo> {
 	assertSafeWorktreeLocation(worktreePath, toplevel, dedicatedRoot);
 	// Absence is required before claiming any partial artifacts from this attempt.
 	const branch = await tx.git(toplevel, ["show-ref", "--verify", "--quiet", `refs/heads/${naming.requestedBranch}`], [0, 1]);
@@ -958,7 +969,7 @@ async function createNativeWorktree(
 	catch (error) { if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error; }
 	if (branch.status !== 1 || pathExists) throw new Error(`worktree path or branch already exists: ${worktreePath}, ${naming.requestedBranch}`);
 	tx.attempt(index, naming.requestedBranch, worktreePath);
-	ensureProjectWorktreeDir(dedicatedRoot, toplevel);
+	ensureWorktreeParent(dedicatedRoot, worktreePath);
 	const recordedBaseDir = normalizeComparableCwd(path.dirname(worktreePath));
 	await tx.git(toplevel, ["worktree", "add", worktreePath, "-b", naming.requestedBranch, baseCommit]);
 	const worktree: WorktreeInfo = {
@@ -973,7 +984,123 @@ async function createNativeWorktree(
 		naming,
 	};
 	tx.validated(worktree);
-	return finalizeCreatedWorktree(tx, toplevel, cwdRelative, runId, baseCommit, setupHook, agent, worktree);
+	return worktree;
+}
+
+export interface TaskWorktreeRequest extends Pick<CreateWorktreesOptions, "baseDir" | "branchPrefix" | "baseRef" | "signal" | "deadlineAt"> {
+	cwd: string;
+	baseCommit: string;
+	spec: string;
+	task: string;
+	parentSessionId: string;
+	runId: string;
+}
+
+function assertTaskLocation(root: string, repoRoot: string, worktreePath: string): void {
+	assertSafeWorktreeLocation(worktreePath, repoRoot, root);
+	if (path.relative(worktreePath, normalizeComparableCwd(worktreePath)) !== "") {
+		throw new Error("Task worktree path is redirected outside its designated location");
+	}
+	for (let dir = path.dirname(worktreePath); ; dir = path.dirname(dir)) {
+		if (path.basename(dir).toLowerCase() === ".git" || fs.lstatSync(path.join(dir, ".git"), { throwIfNoEntry: false })) {
+			throw new Error("Task worktree must be outside every repository checkout");
+		}
+		if (dir === path.dirname(dir)) break;
+	}
+}
+
+/** Check the entire batch with the allocator's portable key rules before taking its first grant. */
+export function isTaskWorktreeKey(key: unknown): key is string {
+	return typeof key === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(key) && encodeIndexSegment(key) === key;
+}
+
+export function assertTaskGitIdle(gitDir: string): void {
+	const busy = ["index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START"];
+	if (busy.some(name => fs.lstatSync(path.join(gitDir, name), { throwIfNoEntry: false }))) {
+		throw new Error("Task worktree has a Git lock or operation in progress");
+	}
+}
+
+export function taskWorktreeLocation(repoRoot: string, spec: string, task: string, baseDir?: string, branchPrefix?: string) {
+	const root = normalizeComparableCwd(resolveWorktreeDedicatedRoot(baseDir, repoRoot));
+	const worktreePath = path.join(buildNativeProjectPath(root, repoRoot), spec, task);
+	assertTaskLocation(root, repoRoot, worktreePath);
+	const naming = buildWorktreeNaming({ runId: shortWorktreeHash(spec), index: 0, label: task, branchPrefix });
+	return { root, worktreePath, naming };
+}
+
+/** Explicit pre-launch allocation, independent of placement and ordinary worktree: true setup. */
+export async function acquireTaskWorktree(request: TaskWorktreeRequest) {
+	const input = { ...request };
+	const { cwd, spec, task, parentSessionId, runId } = input;
+	if (![parentSessionId, runId].every((id) => typeof id === "string" && id && id === id.trim())) {
+		throw new Error("Task worktree ownership requires a parent session and run id");
+	}
+	if (!path.isAbsolute(cwd)) throw new Error("Task worktree source cwd must be absolute");
+	if (![spec, task].every(isTaskWorktreeKey)) {
+		throw new Error("Invalid worktree spec or task key");
+	}
+	const { claimTaskWorktree, taskHandoffPath } = await import("./parallel-handoff.ts");
+	const { parseGitWorktreeList, samePath } = await import("./worktree-cleanup-plan.ts");
+	return withWorktreeTransaction(() => withRepositoryWorktreeLock(cwd, async () => {
+		const tx = new SetupTransaction(cwd, { signal: input.signal, deadlineAt: input.deadlineAt });
+		const { toplevel, baseCommit, cwdRelative } = await resolveRepoState(tx, cwd, input.baseRef, true);
+		if (baseCommit !== input.baseCommit) throw new Error(`Task worktree base commit mismatch: ${input.baseRef ?? "HEAD"} resolves to ${baseCommit}`);
+		const repoRoot = fs.realpathSync.native(toplevel);
+		if (cwdRelative) {
+			const entry = await tx.gitChecked(repoRoot, ["ls-tree", "-d", "-z", baseCommit, "--", `:(literal)${cwdRelative.split(path.sep).join("/")}`]);
+			if (!entry.startsWith("040000 tree ")) throw new Error("Task cwd is not a directory in the verified base commit");
+		}
+		const { root, worktreePath, naming } = taskWorktreeLocation(repoRoot, spec, task, input.baseDir, input.branchPrefix);
+		const commonDir = fs.realpathSync.native((await tx.gitChecked(repoRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim());
+		const handoffPath = taskHandoffPath(commonDir, spec, task);
+		const reused = fs.existsSync(handoffPath);
+		const matchingCheckouts = async () => {
+			const listed = parseGitWorktreeList(await tx.gitChecked(repoRoot, ["worktree", "list", "--porcelain", "-z"]));
+			return listed.filter((entry) => entry.branch === naming.requestedBranch || samePath(entry.path, worktreePath));
+		};
+		if (!reused) {
+			if ((await matchingCheckouts()).length) throw new Error("Worktree path or branch already registered without task ownership evidence; preserved");
+			// Git also forbids a branch that is an ancestor or descendant of another ref.
+			const ref = `refs/heads/${naming.requestedBranch}`;
+			const namespace = `refs/heads/${naming.requestedBranch.split("/")[0]}`;
+			const refs = await tx.gitChecked(repoRoot, ["for-each-ref", "--format=%(refname)", namespace]);
+			if (refs.split(/\r?\n/).some((other) => other === ref || ref.startsWith(`${other}/`) || other.startsWith(`${ref}/`))) {
+				throw new Error("Task worktree branch conflicts with an existing Git ref");
+			}
+		}
+		const worktree: WorktreeInfo = reused ? {
+			path: worktreePath, branch: naming.requestedBranch, index: 0, provider: "native", naming,
+			recordedBaseDir: normalizeComparableCwd(path.dirname(worktreePath)), agentCwd: worktreePath,
+			nodeModulesLinked: false, syntheticPaths: [],
+		} : await addNativeWorktree(tx, repoRoot, 0, baseCommit, root, naming, worktreePath);
+		worktree.agentCwd = path.join(worktreePath, cwdRelative);
+		const matches = await matchingCheckouts();
+		if (matches.length !== 1 || matches[0]?.branch !== worktree.branch || !samePath(matches[0].path, worktreePath)) {
+			throw new Error("Task worktree branch is missing, changed or occupied by another checkout");
+		}
+		if (matches[0].locked || matches[0].prunable) throw new Error("Git worktree is locked or stale; preserved for reconciliation");
+		if (!fs.statSync(worktree.agentCwd, { throwIfNoEntry: false })?.isDirectory() || path.relative(worktree.agentCwd, fs.realpathSync.native(worktree.agentCwd))) {
+			throw new Error("Task cwd is missing or redirected outside the allocated checkout");
+		}
+		const actual = await tx.gitChecked(worktree.agentCwd, [
+			"rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "HEAD", "--symbolic-full-name", "HEAD",
+		]);
+		const [checkout, common, gitDir, head, ref] = actual.trimEnd().split(/\r?\n/);
+		if (!checkout || !common || !gitDir || !samePath(checkout, worktreePath) || !samePath(common, commonDir) || ref !== `refs/heads/${worktree.branch}`) {
+			throw new Error("Task cwd does not identify the allocated repository checkout and branch");
+		}
+		if (head !== baseCommit || matches[0].head !== baseCommit) throw new Error("Task worktree HEAD differs from the verified base; commits preserved");
+		const status = await tx.gitChecked(worktreePath, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored", "--ignore-submodules=none"]);
+		if (status) throw new Error("Task worktree is dirty; uncommitted, untracked or ignored files preserved");
+		assertTaskGitIdle(gitDir);
+		tx.check();
+		const { endWrite, grant } = claimTaskWorktree(commonDir, input, { cwd: repoRoot, baseCommit, worktrees: [worktree] }, reused);
+		return {
+			repoRoot, baseCommit, branch: worktree.branch, worktreePath, cwd: worktree.agentCwd,
+			spec, task, parentSessionId, runId, handoffPath, reused, endWrite, grant,
+		};
+	}, { signal: input.signal }));
 }
 
 interface WorktrunkSwitchOutput {

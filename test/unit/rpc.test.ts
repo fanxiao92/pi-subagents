@@ -8,6 +8,12 @@ import { closeStopInbox, consumeStopRequestPayload, stopRequestPath, stopRequest
 import { getArtifactPaths, getArtifactsDir } from "../../src/shared/artifacts.ts";
 import { readStatus } from "../../src/shared/utils.ts";
 import { recordSessionReplacement } from "../../src/shared/session-succession.ts";
+import { currentCompletionOwnerId } from "../../src/shared/completion-owner.ts";
+import { stopAsyncRun } from "../../src/runs/foreground/async-stop-action.ts";
+import { steerWorkflowRun } from "../../src/runs/foreground/workflow-foreground-steering.ts";
+import { dismissRecoveredWorkflow } from "../../src/runs/foreground/async-dismiss-action.ts";
+import { steerAsyncRun } from "../../src/runs/foreground/async-steering-action.ts";
+import { resolveAsyncResumeTarget } from "../../src/runs/background/async-resume.ts";
 import { readProcessTerminal } from "../../src/runs/background/process-terminal.ts";
 import { writeAsyncResultFile } from "../../src/runs/background/result-files.ts";
 import {
@@ -1142,6 +1148,70 @@ describe("subagent extension RPC bridge", () => {
 			bridge.dispose();
 		} finally {
 			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("a restored checkout coordinator cannot steer, dismiss, drain or stop through an old controller", async t => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tab-coordinator-"));
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const runId = "run-checkout", asyncDir = path.join(root, runId), parent = path.join(root, "parent.jsonl");
+		fs.mkdirSync(asyncDir);
+		const status = { runId, sessionId: parent, mode: "workflow", state: "running", pid: process.pid,
+			startedAt: 100, lastUpdate: 100, steps: [{ agent: "worker", status: "running", workflowKey: "task-1", herdrLaunchRunId: "child" }],
+			herdrParentSessionId: "original", completionOwnerId: "old-process" };
+		const file = path.join(asyncDir, "status.json");
+		fs.writeFileSync(file, JSON.stringify(status));
+		const state = { currentSessionId: parent, supervisorOwnerSessionId: "original", completionOwnerId: currentCompletionOwnerId(),
+			asyncJobs: new Map(), foregroundControls: new Map() } as SubagentState;
+		const steer = await steerWorkflowRun({ state, runId, asyncDir, message: "not mine", ackTimeoutMs: 0 });
+		assert.equal(steer.isError, true, "foreign steering");
+		assert.equal(dismissRecoveredWorkflow(state, { asyncDir }).isError, true, "dismiss");
+		assert.deepEqual(fs.readdirSync(asyncDir), ["status.json"]);
+		assert.equal(fs.readFileSync(file, "utf8"), JSON.stringify(status));
+		const controller = new AbortController();
+		state.workflowControllers = new Map([[runId, controller]]);
+		state.workflowDrains = new Map([[runId, () => assert.fail("must not drain")]]);
+		fs.writeFileSync(file, JSON.stringify({ ...status, completionOwnerId: currentCompletionOwnerId() }));
+		state.supervisorOwnerSessionId = "fork";
+		for (const drain of [true, false]) assert.equal(stopAsyncRun(state, runId, () => true, { asyncDir }, undefined, drain)?.isError, true);
+		assert.equal(controller.signal.aborted, false);
+		state.supervisorOwnerSessionId = "original";
+		assert.ok(!stopAsyncRun(state, runId, () => true, { asyncDir })?.isError);
+		assert.equal(controller.signal.aborted, true);
+	});
+
+	it("Windows Tab control requires the launching Pi process, original file and UUID even after workflow reattachment", async t => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tab-control-"));
+		t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+		const runId = "run-tab", asyncDir = path.join(root, runId), parent = path.join(root, "parent.jsonl"), fork = path.join(root, "fork.jsonl");
+		fs.mkdirSync(asyncDir);
+		recordSessionReplacement(fork, parent);
+		const status = { runId, sessionId: parent, mode: "single", state: "running", pid: process.pid,
+			startedAt: 100, lastUpdate: 100, steps: [{ agent: "worker", status: "running", startedAt: 100 }],
+			herdrTab: { state: "launching" }, herdrParentSessionId: "original", completionOwnerId: currentCompletionOwnerId() };
+		for (const variant of ["inherited", "fork", "other-process", "missing-uuid", "original"]) {
+			const file = variant === "inherited" ? fork : parent;
+			const uuid = variant === "fork" ? "replacement" : "original";
+			fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify({ ...status,
+				...(variant === "other-process" ? { completionOwnerId: "other" } : {}),
+				...(variant === "missing-uuid" ? { herdrParentSessionId: undefined } : {}) }));
+			const state = { currentSessionId: file, supervisorOwnerSessionId: uuid, completionOwnerId: currentCompletionOwnerId(), asyncJobs: new Map() } as SubagentState;
+			const events = new FakeEvents();
+			const bridge = registerSubagentRpcBridge({ events, state, getContext: () => ctx(uuid, file), asyncDirRoot: root,
+				execute: async () => assert.fail("RPC stop must not call executor"), resultsDir: path.join(root, "results"), kill: () => true, now: () => 150 });
+			const reply = await request(events, `stop-${variant}`, "stop", { id: runId });
+			bridge.dispose();
+			assert.equal(reply.success, variant === "original", variant);
+			if (variant === "original") {
+				assert.equal(consumeStopRequestPayload(asyncDir)?.type, "stop");
+				continue;
+			}
+			assert.equal(stopAsyncRun(state, runId, () => true, { asyncDir, reattachedRunId: runId })?.isError, true, variant);
+			assert.equal(consumeStopRequestPayload(asyncDir), undefined);
+			const steer = await steerAsyncRun({ state, runId, message: "not mine", location: { asyncDir }, kill: () => true,
+				onRequestQueued: () => assert.fail("cannot enqueue input on a recovered Tab") });
+			assert.equal(steer.isError, true, variant);
+			assert.throws(() => resolveAsyncResumeTarget({ id: runId }, { asyncDirRoot: root, kill: () => true }, { sessionId: file, requireSessionFile: false }), /session|control/i);
 		}
 	});
 

@@ -74,6 +74,34 @@ it("resends a notice whose wake Pi never started when the next process opens the
 	}
 });
 
+it("keeps an unstarted Windows result on the original parent's follow-up queue, not a fork's", async () => {
+	const file = session();
+	const first = processOn(file);
+	first.bind();
+	const parentSessionId = first.manager.getSessionId();
+	const receipt = { parentSessionId, runId: randomUUID(), nativeSessionId: randomUUID(), requestId: "1_12345678ab", state: "settled", acceptanceObserved: true } as const;
+	assert.equal(await first.notifier.deliver({
+		id: receipt.runId, sessionId: parentSessionId, success: true, summary: "Saved report ready.",
+		results: [{ nativeMachine: { provider: "herdr", machineId: "local", receipt } }],
+	}), true);
+	first.quit();
+	const fork = session();
+	fork.entries.push(...file.entries);
+	const other = processOn(fork, true);
+	const original = processOn(file, true);
+	other.bind();
+	original.bind();
+	await tick();
+	try {
+		assert.equal(other.sent.length, 0);
+		assert.deepEqual(original.sent.map(item => item.options), [{ triggerTurn: true, deliverAs: "followUp" }]);
+		assert.deepEqual(original.sent[0]!.message.details.runs[0].nativeMachine.receipt, receipt);
+	} finally {
+		other.quit();
+		original.quit();
+	}
+});
+
 it("resends a pending notice that only another branch of the session carries", async () => {
 	const file = session();
 	const first = processOn(file);

@@ -282,7 +282,7 @@ export function parseGitWorktreeList(raw: string): GitWorktreeRecord[] {
 		current = undefined;
 	};
 
-	for (const line of raw.split(/\r?\n/)) {
+	for (const line of raw.split(raw.includes("\0") ? "\0" : /\r?\n/)) {
 		if (!line.trim()) {
 			flush();
 			continue;

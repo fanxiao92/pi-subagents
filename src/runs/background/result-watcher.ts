@@ -26,7 +26,7 @@ import { recordWaitCompletion } from "./wait-completions.ts";
 import { syncMissionFromAsyncCompletion } from "../../missions/lifecycle.ts";
 import { acknowledgeMissionObserverSnapshot, missionObserverIndexPath, missionObserverResultCandidateFiles, promotePendingResultFile, readResultPayload, resultCandidateFilesForSession, resultPayloadPathForIndexedRun, resultPayloadPathForMissionObserverRun, resultPayloadPathForSessionRun, resultSnapshotReplaced, retireResultSnapshot, withResultRunLease, writeAsyncResultFile, writeResultIndexForData, type ResultSnapshot } from "./result-files.ts";
 import type { CompletionNotifier, CompletionNotification } from "./notify.ts";
-import type { ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
+import { checkTabDelivery, matchesTabReceipt, type ResultDeliveryOwnership } from "./result-delivery-ownership.ts";
 import { reportSessionWarning } from "../../shared/session-warnings.ts";
 
 const WATCHER_RESTART_DELAY_MS = 3000;
@@ -48,6 +48,8 @@ type ResultWatcherTimers = {
 };
 
 type ResultWatcherDeps = {
+	/** Trusted runner root, never a path supplied by a result. */
+	asyncDirRoot?: string;
 	fs?: ResultWatcherFs;
 	timers?: ResultWatcherTimers;
 	notifier?: Pick<CompletionNotifier, "deliver"> & Partial<Pick<CompletionNotifier, "flush">>;
@@ -347,7 +349,7 @@ export function createResultWatcher(
 		// Missing identity stays on the normal parser path so malformed or legacy
 		// files keep their existing diagnostics and compatibility behavior.
 		if (!identity.sessionId) return true;
-		if (ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId))) return true;
+		if (ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId, identity.runId))) return true;
 		// Acknowledgment removes the observer index; gating on the mission binding instead
 		// re-ran mission sync for an unowned result on every scan.
 		if (identity.runId && fsApi.existsSync(missionObserverIndexPath(resultsDir, identity.runId))) return true;
@@ -417,10 +419,18 @@ export function createResultWatcher(
 			let data = parseResult(raw);
 			if (typeof data.sessionId !== "string" || !data.sessionId) return;
 			const sessionId = data.sessionId;
-			const completionOwnerId = deliveryOwnerId(sessionId, data.completionOwnerId, data.completionOwnerProcess, data.parentWorkflowRunId);
+			const completionOwnerId = deliveryOwnerId(sessionId, data.completionOwnerId, data.completionOwnerProcess, data.parentWorkflowRunId, data.runId);
 			const runId = typeof data.runId === "string" && data.runId
 				? data.runId
 				: typeof data.id === "string" && data.id ? data.id : file.replace(/\.json$/i, "");
+			const tab = checkTabDelivery(data, file.slice(0, -5), state, deps.asyncDirRoot);
+			if (tab !== "ordinary") {
+				if (!ownsCompletion(sessionId, completionOwnerId, deliveryEpoch) || sessionId !== state.currentSessionId) return;
+				if (tab === "unknown" || !matchesTabReceipt(data, state.supervisorOwnerSessionId)) {
+					reportResultWatcherWarning(state, `Windows Herdr run ${file.slice(0, -5)}: cannot verify the original request. Result and Tab retained for review; do not redispatch.`);
+					return;
+				}
+			}
 			const toolCallId = typeof data.toolCallId === "string" ? data.toolCallId : undefined;
 			let read: ResultSnapshot = { runId, sessionId, toolCallId, snapshot: raw, ...(publicAtRead !== undefined && publicAtRead !== raw ? { stalePublic: publicAtRead } : {}) };
 			const markReplacedPayload = (): boolean => {
@@ -461,7 +471,10 @@ export function createResultWatcher(
 				}
 			}
 			const epoch = deliveryEpoch;
-			if (!ownsCompletion(sessionId, completionOwnerId, epoch)) return;
+			if (!ownsCompletion(sessionId, completionOwnerId, epoch) || !matchesTabReceipt(data, state.supervisorOwnerSessionId)) return;
+			// The original parent can have been offline for this entire turn. Unlike ordinary
+			// history, a verified, still-undelivered Tab result needs its native follow-up.
+			if (tab === "verified") triggerTurn = true;
 			const completionPersisted = recordWaitCompletion(state, runId, data, Date.now(), completionTtlMs, {
 				resultsDir,
 				sessionId,
@@ -733,9 +746,11 @@ export function createResultWatcher(
 			return !isNotFound(error);
 		}
 		const identity = resultFileIdentity(raw, file);
-		if (!identity.sessionId || !ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId))) return false;
+		if (!identity.sessionId || !ownsResult(identity.sessionId, deliveryOwnerId(identity.sessionId, identity.completionOwnerId, identity.completionOwnerProcess, identity.parentWorkflowRunId, identity.runId))) return false;
 		try {
-			return !hasDeliveredNotification(parseResult(raw));
+			const data = parseResult(raw);
+			return !hasDeliveredNotification(data) && (matchesTabReceipt(data, state.supervisorOwnerSessionId)
+				|| (data.sessionId === state.currentSessionId && data.results?.[0]?.nativeMachine?.receipt?.parentSessionId === state.supervisorOwnerSessionId));
 		} catch {
 			// A partial write is retried by the watcher; until then it counts as undelivered.
 			return true;

@@ -10,7 +10,7 @@ import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { validateUsageBudgetConfig } from "../shared/usage-budget.ts";
 import { intersectSubagentCapabilityCeilings, normalizeCapabilityCeilingAllowedAgents, parseSubagentCapabilityCeiling, type ResolvedSubagentCapabilityCeiling } from "../shared/capability-ceiling.ts";
 import { validateRunFanoutBudgetDescriptor } from "../shared/run-fanout-budget.ts";
-import { ownsRun } from "../shared/run-ownership.ts";
+import { ownsRun, tabControlDenied, type TabController } from "../shared/run-ownership.ts";
 import { reconcileAsyncRun } from "./stale-run-reconciler.ts";
 import { resultFilePath, resultPayloadPathForIndexedRun } from "./result-files.ts";
 import { canScanAsyncRunPrefix, MIN_SAFE_ASYNC_RUN_PREFIX_LENGTH } from "./run-id-query.ts";
@@ -39,6 +39,7 @@ export interface AsyncResumeDeps {
 }
 
 export interface AsyncResumeOptions {
+	tabController?: TabController;
 	requireSessionFile?: boolean;
 	sessionId?: string;
 }
@@ -83,7 +84,7 @@ interface AsyncResultFile {
 	launchContractDigest?: string;
 	capabilityCeiling?: ResolvedSubagentCapabilityCeiling;
 	admissionCapabilityCeiling?: ResolvedSubagentCapabilityCeiling;
-	results?: Array<{ agent?: string; sessionName?: string; success?: boolean; sessionFile?: string; intercomTarget?: string; model?: string; thinking?: string; launchContractDigest?: string; capabilityCeiling?: ResolvedSubagentCapabilityCeiling }>;
+	results?: Array<{ nativeMachine?: { receipt?: unknown }; agent?: string; sessionName?: string; success?: boolean; sessionFile?: string; intercomTarget?: string; model?: string; thinking?: string; launchContractDigest?: string; capabilityCeiling?: ResolvedSubagentCapabilityCeiling }>;
 }
 
 export interface AsyncRunLocation {
@@ -573,6 +574,9 @@ export function resolveAsyncResumeTarget(params: AsyncResumeParams, deps: AsyncR
 	const notOwned = recoveryDescriptor
 		? !ownsRun(options.sessionId, recoveryDescriptor.sessionId)
 		: (status && !ownsRun(options.sessionId, status.sessionId)) || (result && !ownsRun(options.sessionId, result.sessionId));
+	if (tabControlDenied(status, runId, options.tabController) || (!status?.herdrTab && result?.results?.some(step => step?.nativeMachine?.receipt))) {
+		throw new Error(`Windows Tab '${runId}' is read-only. Recovered results do not grant control of the original Pi.`);
+	}
 	if (options.sessionId && notOwned) {
 		throw new Error(`Async run '${runId}' was not found in the active session.`);
 	}
